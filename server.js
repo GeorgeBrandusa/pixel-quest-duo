@@ -1,6 +1,7 @@
 import { createServer } from "node:http";
 import { randomInt, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClient } from "redis";
@@ -22,6 +23,7 @@ import {
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 3000);
 const rooms = new Map();
+const tickDurations = [];
 const redisClient = process.env.REDIS_URL ? createClient({ url: process.env.REDIS_URL }) : null;
 const redisRoomPrefix = "pixel-quest:room:";
 const reconnectGraceMs = 45_000;
@@ -1121,6 +1123,11 @@ function enterRoom(socket, room, name) {
 function handleMessage(socket, payload) {
   if (!payload || typeof payload !== "object") return;
 
+  if (payload.type === "perf-ping") {
+    if (Number.isFinite(payload.sentAt)) send(socket, { type: "perf-pong", sentAt: payload.sentAt });
+    return;
+  }
+
   if (payload.type === "resume") {
     if (socket.roomCode) return fail(socket, "You are already in a room.");
     const code = String(payload.code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
@@ -1321,7 +1328,20 @@ const server = createServer(async (request, response) => {
   const pathname = new URL(request.url, "http://localhost").pathname;
   if (pathname === "/health") {
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ok: true, rooms: rooms.size, reconnectPersistence: Boolean(redisClient?.isReady) }));
+    const sortedTickDurations = [...tickDurations].sort((a, b) => a - b);
+    const percentile = (fraction) => sortedTickDurations.length
+      ? sortedTickDurations[Math.ceil(sortedTickDurations.length * fraction) - 1]
+      : null;
+    response.end(JSON.stringify({
+      ok: true,
+      rooms: rooms.size,
+      reconnectPersistence: Boolean(redisClient?.isReady),
+      tickDurationMs: {
+        p50: percentile(0.5),
+        p95: percentile(0.95),
+        samples: sortedTickDurations.length,
+      },
+    }));
     return;
   }
 
@@ -1907,6 +1927,7 @@ const simulationTickMs = 50;
 const simulationDelta = simulationTickMs / 1000;
 
 setInterval(() => {
+  const tickStartedAt = performance.now();
   for (const room of rooms.values()) {
     if (!room.started) continue;
     const level = levels[room.levelIndex];
@@ -1921,6 +1942,8 @@ setInterval(() => {
     advanceRoom(room);
     broadcast(room, false);
   }
+  tickDurations.push(performance.now() - tickStartedAt);
+  if (tickDurations.length > 240) tickDurations.shift();
 }, simulationTickMs);
 
 setInterval(removeExpiredPlayers, 1000);
