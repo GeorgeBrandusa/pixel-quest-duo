@@ -1,9 +1,10 @@
 import { createServer } from "node:http";
-import { randomInt, randomUUID } from "node:crypto";
+import { createHash, randomInt, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { brotliCompressSync, gzipSync } from "node:zlib";
 import { createClient } from "redis";
 import { WebSocketServer, WebSocket } from "ws";
 import { createStateDelta } from "./state-delta.js";
@@ -24,6 +25,7 @@ const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 3000);
 const rooms = new Map();
 const tickDurations = [];
+const staticAssetCache = new Map();
 const redisClient = process.env.REDIS_URL ? createClient({ url: process.env.REDIS_URL }) : null;
 const redisRoomPrefix = "pixel-quest:room:";
 const reconnectGraceMs = 45_000;
@@ -31,6 +33,58 @@ const roomPersistenceIntervalMs = 1_000;
 const roomPersistenceTtlSeconds = 900;
 const codeChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const quickEmotes = new Map([["here", "HERE!"], ["help", "HELP!"], ["thumbs-up", "👍"]]);
+
+function cacheRepresentation(body) {
+  const hash = createHash("sha256").update(body).digest("hex");
+  return { body, etag: `"${hash}"` };
+}
+
+async function getCachedStaticAsset(filePath) {
+  let assetPromise = staticAssetCache.get(filePath);
+  if (!assetPromise) {
+    assetPromise = readFile(path.join(root, filePath)).then((content) => ({
+      identity: cacheRepresentation(content),
+      gzip: cacheRepresentation(gzipSync(content)),
+      br: cacheRepresentation(brotliCompressSync(content)),
+    }));
+    staticAssetCache.set(filePath, assetPromise);
+  }
+  try {
+    return await assetPromise;
+  } catch (error) {
+    if (staticAssetCache.get(filePath) === assetPromise) staticAssetCache.delete(filePath);
+    throw error;
+  }
+}
+
+function selectContentEncoding(header = "") {
+  if (!header) return "identity";
+  const qualities = new Map();
+  for (const entry of header.split(",")) {
+    const [encoding, ...parameters] = entry.trim().split(";");
+    if (!encoding) continue;
+    const qualityParameter = parameters.find((parameter) => parameter.trim().startsWith("q="));
+    const quality = qualityParameter ? Number(qualityParameter.trim().slice(2)) : 1;
+    qualities.set(encoding.toLowerCase(), Number.isFinite(quality) && quality >= 0 && quality <= 1 ? quality : 0);
+  }
+  const wildcard = qualities.get("*");
+  const qualityFor = (encoding) => {
+    if (qualities.has(encoding)) return qualities.get(encoding);
+    if (encoding === "identity") return wildcard ?? 1;
+    return wildcard ?? 0;
+  };
+  let selected = null;
+  let selectedQuality = 0;
+  for (const encoding of ["br", "gzip", "identity"]) {
+    const quality = qualityFor(encoding);
+    if (quality > selectedQuality) {
+      selected = encoding;
+      selectedQuality = quality;
+    }
+  }
+  return selected;
+}
+
 const handcraftedLevels = [
   {
     name: "THE CLOVER RIDGE",
@@ -1361,9 +1415,36 @@ const server = createServer(async (request, response) => {
   }
 
   try {
-    const content = await readFile(path.join(root, file[0]));
-    response.writeHead(200, { "content-type": file[1], "cache-control": "no-store" });
-    response.end(content);
+    const encoding = selectContentEncoding(request.headers["accept-encoding"]);
+    if (!encoding) {
+      response.writeHead(406, { vary: "Accept-Encoding" });
+      response.end();
+      return;
+    }
+    const asset = await getCachedStaticAsset(file[0]);
+    const representation = asset[encoding];
+    const hashedFilename = /(?:^|[\\/])[^\\/]+\.[a-f0-9]{8,}\.[^\\/]+$/i.test(file[0]);
+    const headers = {
+      "cache-control": hashedFilename
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=0, must-revalidate",
+      etag: representation.etag,
+      vary: "Accept-Encoding",
+    };
+    if (encoding !== "identity") headers["content-encoding"] = encoding;
+    const ifNoneMatch = request.headers["if-none-match"]?.split(",").map((tag) => tag.trim());
+    const currentTag = representation.etag.replace(/^W\//, "");
+    if (ifNoneMatch?.some((tag) => tag === "*" || tag.replace(/^W\//, "") === currentTag)) {
+      response.writeHead(304, headers);
+      response.end();
+      return;
+    }
+    response.writeHead(200, {
+      ...headers,
+      "content-type": file[1],
+      "content-length": representation.body.length,
+    });
+    response.end(representation.body);
   } catch {
     response.writeHead(500);
     response.end("Unable to load the game");
