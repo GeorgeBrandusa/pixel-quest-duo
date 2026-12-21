@@ -1929,7 +1929,7 @@ const simulationDelta = simulationTickMs / 1000;
 setInterval(() => {
   const tickStartedAt = performance.now();
   for (const room of rooms.values()) {
-    if (!room.started) continue;
+    if (!room.started || room.completed) continue;
     const level = levels[room.levelIndex];
     updateRoomPlatforms(room, simulationDelta);
     for (const player of room.players.values()) updatePlayer(player, room, level, simulationDelta);
