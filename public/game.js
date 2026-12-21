@@ -253,6 +253,8 @@ let loadingTimer = null;
 let mouseAttackReleaseTimer = null;
 let emoteCooldownTimer = null;
 let copyFeedbackTimer = null;
+let lastInputSentAt = 0;
+let lastSentInput = null;
 const quickEmoteTimers = new Map();
 const backgroundCache = new Map();
 const emptyActorMap = new Map();
@@ -317,6 +319,7 @@ function clearGameplayInput() {
   state.pressedCodes.clear();
   state.mouseAttack = false;
   state.touch = { left: false, right: false, jump: false, attack: false, interact: false };
+  sendInput();
 }
 
 function openSettings() {
@@ -345,6 +348,7 @@ function refreshKeyboardInputs() {
     state.keys[action] = state.pressedCodes.has(state.preferences.controls[action]);
   }
   state.keys.attack = state.pressedCodes.has(state.preferences.controls.attack) || state.mouseAttack;
+  sendInput();
 }
 
 function playSound(kind = "tap") {
@@ -428,6 +432,28 @@ function send(payload) {
   if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(payload));
 }
 
+function sendInput(force = false) {
+  if (!state.room?.started || state.room.completed || state.socket?.readyState !== WebSocket.OPEN) return;
+  const input = {
+    left: !state.paused && !state.inventoryOpen && (state.keys.left || state.touch.left),
+    right: !state.paused && !state.inventoryOpen && (state.keys.right || state.touch.right),
+    jump: !state.paused && !state.inventoryOpen && (state.keys.jump || state.touch.jump),
+    attack: !state.paused && !state.inventoryOpen && (state.keys.attack || state.touch.attack),
+    interact: !state.paused && !state.inventoryOpen && (state.keys.interact || state.touch.interact),
+  };
+  const changed = !lastSentInput
+    || input.left !== lastSentInput.left
+    || input.right !== lastSentInput.right
+    || input.jump !== lastSentInput.jump
+    || input.attack !== lastSentInput.attack
+    || input.interact !== lastSentInput.interact;
+  const now = performance.now();
+  if (!force && !changed && now - lastInputSentAt < 1000) return;
+  send({ type: "input", ...input });
+  lastSentInput = input;
+  lastInputSentAt = now;
+}
+
 function expireSession(message) {
   clearTimeout(state.reconnectTimer);
   state.reconnectTimer = null;
@@ -485,6 +511,10 @@ function connect(payload) {
       const wasJoined = state.joined;
       state.joined = true;
       performanceSamples.lastUpdateAt = null;
+      if (state.room?.started) {
+        lastSentInput = null;
+        sendInput(true);
+      }
       state.id = message.id;
       state.sessionToken = message.sessionToken;
       state.sessionCode = message.code;
@@ -531,6 +561,7 @@ function connect(payload) {
         updatePerformancePanel();
       }
       if (message.type === "state") state.syncRequested = false;
+      const shouldSyncInput = roomMessage.started && !state.room?.started;
       const previousSnapshot = state.snapshots.at(-1);
       if (previousSnapshot && previousSnapshot.room.levelIndex === roomMessage.levelIndex) {
         detectRoomImpacts(previousSnapshot, roomMessage);
@@ -555,6 +586,10 @@ function connect(payload) {
       });
       if (state.snapshots.length > 6) state.snapshots.shift();
       state.room = roomMessage;
+      if (shouldSyncInput) {
+        lastSentInput = null;
+        sendInput(true);
+      }
       renderRoom(roomMessage);
       if (state.inventoryOpen) renderInventory();
     } else if (message.type === "trade-invite") {
@@ -608,6 +643,9 @@ function connect(payload) {
     if (state.socket !== socket) return;
     if (state.leaving) return;
     if (state.joined || state.connectionMode === "resume") {
+      clearGameplayInput();
+      lastSentInput = null;
+      lastInputSentAt = 0;
       state.socket = null;
       scheduleReconnect();
     } else {
@@ -934,6 +972,8 @@ function resetRoom() {
   state.reconnectAttempt = 0;
   state.socket = null;
   state.room = null;
+  lastSentInput = null;
+  lastInputSentAt = 0;
   state.syncRequested = false;
   state.snapshots = [];
   state.id = null;
@@ -1025,10 +1065,7 @@ function leaveRoom() {
 function togglePause(paused = !state.paused) {
   if (!state.room?.started) return;
   state.paused = paused;
-  if (paused) {
-    clearGameplayInput();
-    state.touch = { left: false, right: false, jump: false, attack: false, interact: false };
-  }
+  if (paused) clearGameplayInput();
   ui.pauseOverlay.hidden = !paused;
 }
 
@@ -1232,7 +1269,11 @@ canvas.addEventListener("contextmenu", (event) => event.preventDefault());
 
 function bindTouch(buttonId, direction) {
   const button = document.querySelector(buttonId);
-  const set = (pressed) => { state.touch[direction] = pressed; };
+  const set = (pressed) => {
+    if (state.touch[direction] === pressed) return;
+    state.touch[direction] = pressed;
+    sendInput();
+  };
   button.addEventListener("pointerdown", (event) => {
     event.preventDefault();
     button.setPointerCapture(event.pointerId);
@@ -1257,16 +1298,8 @@ setInterval(() => {
       send({ type: "perf-ping", sentAt: now });
     }
   }
-  if (!state.room?.started) return;
-  send({
-    type: "input",
-    left: !state.paused && !state.inventoryOpen && (state.keys.left || state.touch.left),
-    right: !state.paused && !state.inventoryOpen && (state.keys.right || state.touch.right),
-    jump: !state.paused && !state.inventoryOpen && (state.keys.jump || state.touch.jump),
-    attack: !state.paused && !state.inventoryOpen && (state.keys.attack || state.touch.attack),
-    interact: !state.paused && !state.inventoryOpen && (state.keys.interact || state.touch.interact),
-  });
-}, 50);
+  sendInput();
+}, 1000);
 
 function drawBackground(theme = "meadow") {
   const themeKey = backgroundPalettes[theme] ? theme : "meadow";
@@ -1847,6 +1880,7 @@ window.addEventListener("orientationchange", () => {
   refreshGameCameraLayout();
 });
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState !== "visible") clearGameplayInput();
   state.lastFrameTime = null;
   refreshGameCameraLayout();
   scheduleDrawScene();
