@@ -22,14 +22,9 @@
       <h1>Confidențialitate<br /><em>și cookie-uri.</em></h1>
       <p class="policy-updated">Ultima actualizare: 21 decembrie 2026</p>
 
-      <aside class="policy-notice">
-        <strong>De completat înainte de publicare</strong>
-        <p>Completează identitatea și datele de contact ale operatorului și verifică furnizorii efectivi de găzduire și stocare înainte de publicare. Acest text este un punct de pornire informativ, nu consultanță juridică și nu garantează conformitatea sau evitarea sancțiunilor.</p>
-      </aside>
-
       <section>
         <h2>1. Cine răspunde de date</h2>
-        <p>Jocul nu solicită numele real, adresa de e-mail, numărul de telefon sau crearea unui cont. Totuși, prelucrează pseudonimul ales în joc și date tehnice de sesiune și de partidă, așa cum este explicat mai jos. Operatorul datelor este <strong>[COMPLETEAZĂ: numele legal al persoanei sau firmei care operează jocul]</strong>, cu adresa la <strong>[COMPLETEAZĂ: adresa poștală]</strong>. Pentru întrebări sau cereri, scrie la <strong>[COMPLETEAZĂ: adresă de e-mail de contact]</strong>.</p>
+        <p>Pixel Quest Duo este operat în scop recreativ de <strong>George Brandusa</strong>, ca persoană fizică. Jocul nu solicită numele real, numărul de telefon sau crearea unui cont, dar prelucrează pseudonimul ales în joc și date tehnice de sesiune și de partidă, așa cum este explicat mai jos. Pentru întrebări sau cereri privind datele personale, scrie la <a href="mailto:georgebrandusa13@gmail.com">georgebrandusa13@gmail.com</a>.</p>
       </section>
 
       <section>
@@ -38,7 +33,7 @@
           <li><strong>Numele ales în joc</strong> (un pseudonim, nu este necesar numele real), codul camerei și datele necesare desfășurării partidei, precum poziția, progresul și inventarul jucătorului. Le folosim pentru a crea/gestiona camerele, a permite jocul multiplayer și reconectarea. Numele și activitatea din cameră sunt vizibile celorlalți participanți la acea cameră.</li>
           <li><strong>Un identificator aleatoriu de sesiune</strong> este folosit pentru reconectarea temporară la cameră. Nu există conturi de utilizator și jocul nu solicită e-mail, număr de telefon sau nume real.</li>
           <li><strong>Setările jocului</strong> (taste, rezoluție și volum) sunt păstrate în stocarea locală a browserului, ca să rămână disponibile la următoarea vizită. Aceste setări nu sunt trimise serverului.</li>
-          <li><strong>Date tehnice de conectare</strong> pot fi prelucrate de furnizorul de găzduire pentru livrarea site-ului, securitate și depanare, conform configurației și jurnalelor furnizorului. Operatorul trebuie să completeze aici furnizorul și perioada reală de păstrare.</li>
+          <li><strong>Date tehnice de conectare</strong> pot fi prelucrate de Render, furnizorul de găzduire, pentru livrarea site-ului, securitate și depanare, conform politicii și jurnalelor furnizorului.</li>
         </ul>
         <p>Datele necesare funcționării partidei sunt prelucrate pentru furnizarea funcției de joc solicitate. Pentru stocarea în browser folosim doar funcții tehnice ale jocului; dacă adăugăm tehnologii neesențiale, cum ar fi analiză sau publicitate, le vom dezactiva până la obținerea consimțământului cerut de lege.</p>
       </section>
@@ -55,19 +50,19 @@
 
       <section>
         <h2>4. Cu cine partajăm datele</h2>
-        <p>Datele de joc sunt transmise serverului printr-o conexiune WebSocket și sunt partajate cu ceilalți jucători din aceeași cameră. În funcție de configurarea serverului:</p>
+        <p>Datele de joc sunt transmise serverului printr-o conexiune WebSocket și sunt partajate cu ceilalți jucători din aceeași cameră. În prezent, serverul este găzduit de Render:</p>
         <ul>
-          <li>furnizorul de găzduire poate prelucra date tehnice de conectare; <strong>[COMPLETEAZĂ: furnizorul și linkul către politica lui de confidențialitate]</strong>;</li>
-          <li>dacă este configurat Redis (<code>REDIS_URL</code>), starea temporară a camerelor, inclusiv numele și datele sesiunii jucătorilor, poate fi salvată acolo pentru reconectare; <strong>[COMPLETEAZĂ: furnizorul/locația Redis sau confirmă că este găzduit de tine]</strong>;</li>
-          <li>fonturile sunt încărcate de la Google Fonts, ceea ce poate transmite către Google date tehnice precum adresa IP și informații despre browser;</li>
+          <li>Render poate prelucra date tehnice de conectare. Consultă <a href="https://render.com/privacy" rel="noopener noreferrer">politica de confidențialitate Render</a>;</li>
+          <li>Redis nu este configurat în prezent. Datele temporare ale camerelor sunt ținute în memoria serverului și nu sunt salvate într-un serviciu Redis;</li>
+          <li>fonturile sunt încărcate de la Google Fonts, ceea ce poate transmite către Google date tehnice precum adresa IP și informații despre browser. Consultă <a href="https://policies.google.com/privacy" rel="noopener noreferrer">politica de confidențialitate Google</a>;</li>
           <li>butonul PayPal deschide un site terț numai când utilizatorul îl accesează. PayPal aplică propria politică de confidențialitate și propriile tehnologii.</li>
         </ul>
-        <p>Nu vindem date personale și jocul nu include în prezent servicii de analiză sau publicitate. Verifică și completează furnizorii efectivi și eventualele transferuri internaționale de date înainte de lansare.</p>
+        <p>Nu vindem date personale și jocul nu include în prezent servicii de analiză sau publicitate. Furnizorii externi își pot prelucra datele conform propriilor politici, inclusiv în alte jurisdicții.</p>
       </section>
 
       <section>
         <h2>5. Cât timp păstrăm datele</h2>
-        <p>Camerele active sunt păstrate cât timp sunt folosite. După deconectare, reconectarea este permisă pentru cel mult 45 de secunde. Când ultimul jucător părăsește camera sau expiră sesiunea, camera este eliminată. Dacă Redis este activat, starea camerei are un termen tehnic de expirare de 15 minute, reînnoit cât timp camera este activă; camerele închise sunt șterse mai devreme. Setările din <code>localStorage</code> rămân până când utilizatorul le șterge, iar valorile din <code>sessionStorage</code> sunt limitate la sesiunea filei. Furnizorii externi pot avea propriile perioade de păstrare, care trebuie verificate în configurația lor.</p>
+        <p>Camerele active sunt păstrate în memoria serverului cât timp sunt folosite. După deconectare, reconectarea este permisă pentru cel mult 45 de secunde. Când ultimul jucător părăsește camera sau expiră sesiunea, aceasta este eliminată; datele temporare ale camerelor se pierd și la repornirea serverului. Setările din <code>localStorage</code> rămân până când utilizatorul le șterge, iar valorile din <code>sessionStorage</code> sunt limitate la sesiunea filei. Render poate păstra separat jurnale tehnice conform politicii sale de confidențialitate.</p>
       </section>
 
       <section>
