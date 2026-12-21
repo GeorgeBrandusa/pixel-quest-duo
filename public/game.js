@@ -29,29 +29,6 @@ const defaultControls = {
   inventory: "KeyI",
 };
 const resolutionOptions = [640, 960, 1280];
-const performanceMode = new URLSearchParams(location.search).get("perf") === "1";
-const performanceSamples = { rtt: [], updateIntervals: [], lastUpdateAt: null, lastPingAt: 0 };
-
-function recordPerformanceSample(samples, value, limit) {
-  samples.push(value);
-  if (samples.length > limit) samples.shift();
-}
-
-function summarizePerformanceSamples(samples) {
-  if (samples.length === 0) return "collecting";
-  const sorted = [...samples].sort((a, b) => a - b);
-  const percentile = (fraction) => sorted[Math.ceil(sorted.length * fraction) - 1];
-  return `p50 ${percentile(0.5).toFixed(1)} / p95 ${percentile(0.95).toFixed(1)} ms (n=${samples.length})`;
-}
-
-function updatePerformancePanel() {
-  if (!performanceMode || !ui.performancePanel) return;
-  ui.performancePanel.textContent = [
-    "PERFORMANCE BASELINE",
-    `RTT: ${summarizePerformanceSamples(performanceSamples.rtt)}`,
-    `State interval: ${summarizePerformanceSamples(performanceSamples.updateIntervals)}`,
-  ].join("\n");
-}
 
 function loadPreferences() {
   let saved;
@@ -81,7 +58,6 @@ function loadPreferences() {
 
 const preferences = loadPreferences();
 const ui = {
-  performancePanel: document.querySelector("#perf-overlay"),
   status: document.querySelector("#connection-status"),
   connectionLabel: document.querySelector("#connection-label"),
   screens: {
@@ -182,8 +158,6 @@ const ui = {
   radarTarget: document.querySelector("#radar-target"),
   radarCopy: document.querySelector("#radar-copy"),
 };
-if (ui.performancePanel) ui.performancePanel.hidden = !performanceMode;
-updatePerformancePanel();
 
 function loadSession() {
   try {
@@ -510,7 +484,6 @@ function connect(payload) {
     if (message.type === "joined") {
       const wasJoined = state.joined;
       state.joined = true;
-      performanceSamples.lastUpdateAt = null;
       if (state.room?.started) {
         lastSentInput = null;
         sendInput(true);
@@ -534,11 +507,6 @@ function connect(payload) {
       ui.loadingCode.textContent = message.code;
       setConnection("Connected", "connected");
       setMessage("");
-    } else if (message.type === "perf-pong") {
-      if (performanceMode && Number.isFinite(message.sentAt)) {
-        recordPerformanceSample(performanceSamples.rtt, performance.now() - message.sentAt, 60);
-        updatePerformancePanel();
-      }
     } else if (message.type === "emote") {
       state.quickEmotes.set(message.playerId, { text: message.text, expiresAt: Date.now() + 2600 });
     } else if (message.type === "state" || message.type === "state-delta") {
@@ -551,14 +519,6 @@ function connect(payload) {
           socket.send(JSON.stringify({ type: "state-sync" }));
         }
         return;
-      }
-      if (performanceMode) {
-        const now = performance.now();
-        if (performanceSamples.lastUpdateAt !== null) {
-          recordPerformanceSample(performanceSamples.updateIntervals, now - performanceSamples.lastUpdateAt, 120);
-        }
-        performanceSamples.lastUpdateAt = now;
-        updatePerformancePanel();
       }
       if (message.type === "state") state.syncRequested = false;
       const shouldSyncInput = roomMessage.started && !state.room?.started;
@@ -1291,13 +1251,6 @@ bindTouch("#touch-attack", "attack");
 bindTouch("#touch-interact", "interact");
 
 setInterval(() => {
-  if (performanceMode && state.joined && state.socket?.readyState === WebSocket.OPEN) {
-    const now = performance.now();
-    if (now - performanceSamples.lastPingAt >= 1000) {
-      performanceSamples.lastPingAt = now;
-      send({ type: "perf-ping", sentAt: now });
-    }
-  }
   sendInput();
 }, 1000);
 
