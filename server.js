@@ -3,12 +3,29 @@ import { randomInt, randomUUID } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { createClient } from "redis";
 import { WebSocketServer, WebSocket } from "ws";
+import {
+  advanceReviveProgress,
+  blocksFrontalAttack,
+  hasSimultaneousSwitchPress,
+  isCoopPuzzleLevel,
+  lootRarity,
+  nextJumpCount,
+  overlapsHazard,
+  storyBossPattern,
+} from "./gameplay-rules.js";
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const port = Number(process.env.PORT ?? 3000);
 const rooms = new Map();
+const redisClient = process.env.REDIS_URL ? createClient({ url: process.env.REDIS_URL }) : null;
+const redisRoomPrefix = "pixel-quest:room:";
+const reconnectGraceMs = 45_000;
+const roomPersistenceIntervalMs = 1_000;
+const roomPersistenceTtlSeconds = 900;
 const codeChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+const quickEmotes = new Map([["here", "HERE!"], ["help", "HELP!"], ["thumbs-up", "👍"]]);
 const difficultyTiers = [
   { name: "EASY", extraMonsters: 0, enemyDamageMultiplier: 0.72, bossHealthMultiplier: 0.72 },
   { name: "NORMAL", extraMonsters: 0, enemyDamageMultiplier: 1, bossHealthMultiplier: 1 },
@@ -24,16 +41,17 @@ const handcraftedLevels = [
     key: { x: 1050, y: 465 },
     hearts: [{ x: 116, y: 464 }, { x: 1060, y: 464 }],
     chests: [
-      { x: 432, y: 464, loot: { type: "weapon", name: "Cloverblade", damage: 2 } },
+      { x: 432, y: 464, loot: { type: "ability", ability: "double-jump", role: "mobility", rarity: "rare", name: "Cloudstep Charm" } },
       { x: 246, y: 464, loot: { type: "armor", name: "Bramble boots", armor: 1 } },
       { x: 626, y: 464, loot: { type: "armor", name: "Hazel charm", armor: 1 } },
       { x: 954, y: 464, loot: { type: "armor", name: "Windguard plate", armor: 1 } },
     ],
+    hazards: [{ x: 564, y: 480, width: 52, height: 20, type: "spikes" }],
     platforms: [
       { x: 0, y: 500, width: 1200, height: 40 },
       { x: 168, y: 420, width: 132, height: 18, suspended: true },
       { x: 356, y: 346, width: 140, height: 18, suspended: true },
-      { x: 548, y: 420, width: 152, height: 18 },
+      { x: 548, y: 420, width: 152, height: 18, moving: true, moveRange: 44 },
       { x: 744, y: 334, width: 130, height: 18 },
       { x: 900, y: 418, width: 138, height: 18, suspended: true },
       { x: 1040, y: 350, width: 112, height: 18, suspended: true },
@@ -42,7 +60,7 @@ const handcraftedLevels = [
       { x: 286, minX: 220, maxX: 346 },
       { x: 432, y: 258, minX: 365, maxX: 520, minY: 226, maxY: 410, type: "flying" },
       { x: 536, minX: 470, maxX: 630 },
-      { x: 750, minX: 690, maxX: 830, boss: true, health: 9, loot: { type: "armor", name: "Cloverguard plate", armor: 1 } },
+      { x: 750, minX: 690, maxX: 830, boss: true, health: 9, loot: { type: "armor", name: "Cloverguard plate", armor: 2, role: "tank", rarity: "epic" } },
     ],
   },
   {
@@ -58,6 +76,7 @@ const handcraftedLevels = [
       { x: 602, y: 464, loot: { type: "armor", name: "Canopy vest", armor: 1 } },
       { x: 954, y: 464, loot: { type: "armor", name: "Glade buckler", armor: 1 } },
     ],
+    hazards: [{ x: 490, y: 480, width: 50, height: 20, type: "spikes" }],
     platforms: [
       { x: 0, y: 500, width: 1200, height: 40 },
       { x: 112, y: 422, width: 126, height: 18, suspended: true },
@@ -69,10 +88,10 @@ const handcraftedLevels = [
       { x: 1040, y: 350, width: 112, height: 18, suspended: true },
     ],
     monsters: [
-      { x: 248, minX: 188, maxX: 334 },
+      { x: 248, minX: 188, maxX: 334, type: "splitter", health: 3 },
       { x: 410, y: 246, minX: 350, maxX: 550, minY: 210, maxY: 410, type: "flying" },
       { x: 492, minX: 430, maxX: 628 },
-      { x: 720, minX: 655, maxX: 830 },
+      { x: 720, minX: 655, maxX: 830, type: "shielded" },
       { x: 850, minX: 812, maxX: 870, boss: true, health: 12, loot: { type: "weapon", name: "Ranger blade", damage: 3 } },
     ],
   },
@@ -89,6 +108,7 @@ const handcraftedLevels = [
       { x: 598, y: 464, loot: { type: "armor", name: "Cinder guard", armor: 1 } },
       { x: 954, y: 464, loot: { type: "armor", name: "Deepforge helm", armor: 1 } },
     ],
+    hazards: [{ x: 432, y: 480, width: 66, height: 20, type: "lava" }],
     platforms: [
       { x: 0, y: 500, width: 1200, height: 40 },
       { x: 146, y: 414, width: 136, height: 18, suspended: true },
@@ -99,16 +119,39 @@ const handcraftedLevels = [
       { x: 1040, y: 344, width: 112, height: 18, suspended: true },
     ],
     monsters: [
-      { x: 260, minX: 204, maxX: 340 },
+      { x: 260, minX: 204, maxX: 340, type: "ranged", health: 2 },
       { x: 410, y: 238, minX: 350, maxX: 552, minY: 194, maxY: 400, type: "flying" },
       { x: 480, minX: 422, maxX: 592 },
-      { x: 700, minX: 648, maxX: 810 },
+      { x: 700, minX: 648, maxX: 810, type: "shielded" },
       { x: 836, minX: 805, maxX: 870, boss: true, health: 15, loot: { type: "armor", name: "Emberstone cuirass", armor: 1 } },
     ],
   },
 ];
 
 const levelCount = 50;
+const storyChapters = [
+  {
+    title: "The Silent Clover Ward",
+    intro: "The Clover Ridge ward has gone dark. Defeat its guardian and recover the seal that opens the old trail.",
+    objective: "Defeat the Cloverguard and recover the first seal",
+    bossName: "The Cloverguard",
+  },
+  {
+    title: "Whispers in Mossveil",
+    intro: "The forest path is sealed by ancient magic. Work together to awaken both switches and reveal the way forward.",
+    soloIntro: "The forest path winds through the old canopy. Defeat the guardian and find the way forward.",
+    objective: "Defeat the Mossveil guardian and find the trail key",
+    coopObjective: "Awaken both switches, then find the trail key",
+    bossName: "The Mossveil Guardian",
+  },
+  {
+    title: "The Emberstone Seal",
+    intro: "The final seal lies deep in Emberstone. Face the guardian, claim the key, and restore the path between the three lands.",
+    objective: "Defeat the Emberstone guardian and recover the final seal",
+    bossName: "The Emberstone Guardian",
+  },
+];
+const campaignEnding = "With the three seals reunited, the Clover Ward shines again. The trail beyond is yours to discover.";
 const generatedThemes = [
   { theme: "meadow", name: "CLOVERFIELD TRAIL" },
   { theme: "forest", name: "MOSSVEIL CANOPY" },
@@ -132,18 +175,19 @@ function makeGeneratedLevel(stage) {
   const layout = platformLayouts[(stage - handcraftedLevels.length) % platformLayouts.length];
   const chests = [220, 480, 740, 960].map((x, index) => {
     const weapon = (stage + index) % 3 === 0;
+    const rarity = lootRarity(stage, index);
     return {
       x,
       y: 464,
       loot: weapon
-        ? { type: "weapon", name: generatedWeapons[(stage + index) % generatedWeapons.length], damage: Math.min(8, 2 + Math.floor(stage / 10)) }
-        : { type: "armor", name: generatedArmor[(stage + index) % generatedArmor.length], armor: 1 },
+        ? { type: "weapon", name: generatedWeapons[(stage + index) % generatedWeapons.length], damage: Math.min(9, 3 + Math.floor(stage / 10)), role: "damage", rarity }
+        : { type: "armor", name: generatedArmor[(stage + index) % generatedArmor.length], armor: rarity === "epic" ? 3 : 2, role: "tank", rarity },
     };
   });
   const bossArena = stage % 10 === 0;
   const loot = stage % 20 === 0
-    ? { type: "armor", name: generatedArmor[stage % generatedArmor.length], armor: 2 }
-    : { type: "weapon", name: generatedWeapons[stage % generatedWeapons.length], damage: Math.min(8, 4 + Math.floor(stage / 15)) };
+    ? { type: "armor", name: generatedArmor[stage % generatedArmor.length], armor: 3, role: "tank", rarity: "epic" }
+    : { type: "weapon", name: generatedWeapons[stage % generatedWeapons.length], damage: Math.min(10, 5 + Math.floor(stage / 15)), role: "damage", rarity: "epic" };
   const monsters = bossArena
     ? [{ x: 810, minX: 630, maxX: 1055, boss: true, health: 34 + Math.floor(stage * 0.7), loot }]
     : template.monsters.map((spawn) => {
@@ -163,12 +207,30 @@ function makeGeneratedLevel(stage) {
     const bonusMobs = Math.min(5, Math.floor(stage / 8));
     for (let index = 0; index < bonusMobs; index += 1) {
       const x = 150 + ((stage * 97 + index * 163) % 850);
-      monsters.push({ x, minX: Math.max(40, x - 55), maxX: Math.min(1090, x + 55), health: 2 + Math.floor(stage / 20) });
+      const type = stage % 6 === 0 ? "ranged" : stage % 9 === 0 ? "splitter" : stage % 4 === 0 ? "shielded" : "ground";
+      monsters.push({ x, minX: Math.max(40, x - 55), maxX: Math.min(1090, x + 55), health: type === "splitter" ? 3 : 2 + Math.floor(stage / 20), type });
     }
+
     if (stage % 7 === 0) {
       monsters.push({ x: 784, y: 236, minX: 700, maxX: 990, minY: 210, maxY: 408, type: "flying" });
     }
   }
+
+  const hazards = [{ x: 564, y: 480, width: 48, height: 20, type: "spikes" }];
+  if (biome.theme === "coast") hazards.push({ x: 340, y: 478, width: 110, height: 22, type: "water" });
+  if (biome.theme === "cavern") hazards.push({ x: 770, y: 478, width: 92, height: 22, type: "lava" });
+  const platforms = [
+    { x: 0, y: 500, width: 1200, height: 40 },
+    ...layout.map((platform, index) => ({
+      ...platform,
+      height: 18,
+      suspended: index % 2 === 0,
+      ...(index === 1 ? { moving: true, moveRange: 36 } : {}),
+      ...(index === 3 ? { falling: true } : {}),
+    })),
+    { x: 900, y: 420, width: 138, height: 18, suspended: true },
+    { x: 1040, y: 350, width: 112, height: 18, suspended: true },
+  ];
 
   return {
     name: `${biome.name} ${String(stage).padStart(2, "0")}`,
@@ -178,12 +240,8 @@ function makeGeneratedLevel(stage) {
     key: { x: 1050, y: 465 },
     hearts: [{ x: 116, y: 464 }, { x: 1060, y: 464 }],
     chests,
-    platforms: [
-      { x: 0, y: 500, width: 1200, height: 40 },
-      ...layout.map((platform, index) => ({ ...platform, height: 18, suspended: index % 2 === 0 })),
-      { x: 900, y: 420, width: 138, height: 18, suspended: true },
-      { x: 1040, y: 350, width: 112, height: 18, suspended: true },
-    ],
+    hazards,
+    platforms,
     monsters,
   };
 }
@@ -192,6 +250,121 @@ const levels = [
   ...handcraftedLevels,
   ...Array.from({ length: levelCount - handcraftedLevels.length }, (_, index) => makeGeneratedLevel(index + handcraftedLevels.length + 1)),
 ];
+
+function serializeRoom(room) {
+  return {
+    savedAt: Date.now(),
+    code: room.code,
+    hostId: room.hostId,
+    started: room.started,
+    mode: room.mode,
+    levelIndex: room.levelIndex,
+    checkpointIndex: room.checkpointIndex,
+    keyCollected: room.keyCollected,
+    completed: room.completed,
+    difficulty: room.difficulty,
+    enemies: room.enemies,
+    chests: room.chests,
+    platforms: room.platforms,
+    projectiles: room.projectiles,
+    bossAttacks: room.bossAttacks,
+    keys: room.keys,
+    switches: room.switches,
+    switchesSolved: room.switchesSolved,
+    hearts: room.hearts,
+    bossLoot: room.bossLoot,
+    storyBeat: room.storyBeat,
+    storyEvents: room.storyEvents,
+    lootNotice: room.lootNotice,
+    lootNoticeExpiresAt: room.lootNoticeExpiresAt,
+    players: [...room.players.values()].map(({ socket, ...player }) => ({
+      ...player,
+      input: { left: false, right: false, jump: false, attack: false, interact: false },
+      jumpHeld: false,
+      attackHeld: false,
+      interactHeld: false,
+      tradeId: null,
+    })),
+  };
+}
+
+function persistRoom(room, immediate = false) {
+  if (!redisClient?.isReady) return;
+  const now = Date.now();
+  if (room.persistTimer) {
+    if (!immediate) return;
+    clearTimeout(room.persistTimer);
+  }
+  const elapsed = now - (room.lastPersistScheduledAt ?? 0);
+  const delay = immediate ? 0 : Math.max(0, roomPersistenceIntervalMs - elapsed);
+  room.lastPersistScheduledAt = now + delay;
+  room.persistTimer = setTimeout(() => {
+    room.persistTimer = null;
+    redisClient.set(`${redisRoomPrefix}${room.code}`, JSON.stringify(serializeRoom(room)), {
+      EX: roomPersistenceTtlSeconds,
+    }).catch((error) => console.error(`Could not persist room ${room.code} to Redis.`, error));
+  }, delay);
+}
+
+function deletePersistedRoom(code) {
+  if (!redisClient?.isReady) return;
+  redisClient.del(`${redisRoomPrefix}${code}`)
+    .catch((error) => console.error(`Could not remove room ${code} from Redis.`, error));
+}
+
+async function restoreRooms() {
+  if (!redisClient) return;
+  for await (const key of redisClient.scanIterator({ MATCH: `${redisRoomPrefix}*`, COUNT: 100 })) {
+    try {
+      const saved = await redisClient.get(key);
+      if (!saved) continue;
+      const data = JSON.parse(saved);
+      if (Date.now() - data.savedAt > roomPersistenceTtlSeconds * 1000
+        || !Array.isArray(data.players) || data.players.length === 0) {
+        await redisClient.del(key);
+        continue;
+      }
+      const disconnectedUntil = Date.now() + reconnectGraceMs;
+      const players = data.players.map((player) => ({
+        ...player,
+        socket: null,
+        disconnectedUntil,
+        input: { left: false, right: false, jump: false, attack: false, interact: false },
+        jumpHeld: false,
+        attackHeld: false,
+        interactHeld: false,
+        tradeId: null,
+      }));
+      const room = {
+        ...data,
+        mode: data.mode === "story" ? "story" : "endless",
+        players: new Map(players.map((player) => [player.id, player])),
+        tradeInvites: new Map(),
+        trades: new Map(),
+      };
+      room.platforms ??= makeRoomPlatforms(room.levelIndex);
+      room.projectiles ??= [];
+      room.bossAttacks ??= [];
+      room.storyEvents ??= {};
+      if (!Array.isArray(room.keys)) {
+        room.keys = [{ id: "key-a", x: levels[room.levelIndex].key.x, y: levels[room.levelIndex].key.y, collected: room.keyCollected }];
+        room.switches = [];
+        room.switchesSolved = true;
+      }
+      room.switches ??= [];
+      room.switchesSolved ??= true;
+      for (const player of players) {
+        player.jumpsUsed ??= 0;
+        player.reviveProgress ??= 0;
+      }
+      rooms.set(room.code, room);
+      persistRoom(room, true);
+      console.log(`Restored room ${room.code} with ${players.length} reconnectable player(s).`);
+    } catch (error) {
+      console.error(`Could not restore room from Redis key ${key}.`, error);
+    }
+  }
+}
 
 function makeCode() {
   let code;
@@ -216,9 +389,36 @@ function difficultyFor(playerCount) {
 function makeChests(levelIndex, chestCount) {
   return levels[levelIndex].chests.slice(0, chestCount).map((chest) => ({
     ...chest,
-    loot: { ...chest.loot },
+    loot: {
+      rarity: chest.loot.rarity ?? lootRarity(levelIndex + 1, chest.x),
+      role: chest.loot.role ?? (chest.loot.type === "weapon" ? "damage" : chest.loot.type === "armor" ? "tank" : "mobility"),
+      ...chest.loot,
+    },
     opened: false,
   }));
+}
+
+function makeRoomPlatforms(levelIndex) {
+  return levels[levelIndex].platforms.map((platform, index) => ({
+    ...platform,
+    baseX: platform.x,
+    baseY: platform.y,
+    phase: index * 1.7,
+    fallingTimer: null,
+  }));
+}
+
+function makeRoomKeys(room) {
+  const level = levels[room.levelIndex];
+  const coopPuzzle = isCoopPuzzleLevel(room.levelIndex, room.difficulty.playerCount, room.mode);
+  room.switches = coopPuzzle
+    ? [{ id: "switch-left", x: 250, y: 464 }, { id: "switch-right", x: 900, y: 464 }]
+    : [];
+  room.switchesSolved = !coopPuzzle;
+  room.keys = coopPuzzle
+    ? [{ id: "key-a", x: 510, y: 464, collected: false }, { id: "key-b", x: 760, y: 464, collected: false }]
+    : [{ id: "key-a", x: level.key.x, y: level.key.y, collected: false }];
+  room.keyCollected = false;
 }
 
 function makeHearts(levelIndex) {
@@ -272,11 +472,19 @@ function makeMonsters(levelIndex, difficulty) {
       phase: index * 1.73,
       direction: index % 2 === 0 ? 1 : -1,
       flying,
+      type: spawn.type ?? "ground",
+      splitOnDeath: spawn.type === "splitter",
       boss: Boolean(spawn.boss),
+      bossPattern: spawn.boss ? storyBossPattern(levelIndex) : null,
+      bossAction: "idle",
+      specialTimer: 0,
+      specialCooldown: spawn.boss ? 2.2 : 0,
+      specialDirection: 1,
       health,
       maxHealth: health,
       loot: spawn.loot ?? null,
       attackCooldown: 0,
+      rangedCooldown: 0,
     };
   });
 }
@@ -317,7 +525,7 @@ function getNextCheckpointLevel(levelIndex) {
 }
 
 function grantLoot(player, room, loot) {
-  const item = { id: randomUUID(), ...loot, equipped: true };
+  const item = { id: randomUUID(), rarity: "common", role: null, ...loot, equipped: loot.type !== "ability" };
   if (item.type === "weapon") {
     item.equipped = item.damage > equippedWeaponDamage(player);
     if (item.equipped) {
@@ -332,13 +540,17 @@ function grantLoot(player, room, loot) {
 }
 
 function resetLevel(room) {
-  const level = levels[room.levelIndex];
-  room.keyCollected = false;
+  makeRoomKeys(room);
   room.completed = false;
   room.enemies = makeMonsters(room.levelIndex, room.difficulty);
   room.chests = makeChests(room.levelIndex, room.difficulty.chestCount);
+  room.platforms = makeRoomPlatforms(room.levelIndex);
+  room.projectiles = [];
+  room.bossAttacks = [];
   room.hearts = makeHearts(room.levelIndex);
   room.bossLoot = null;
+  room.storyBeat = null;
+  room.storyEvents = {};
   room.lootNotice = null;
   room.lootNoticeExpiresAt = 0;
   [...room.players.values()].forEach((player, index) => {
@@ -355,8 +567,10 @@ function resetLevel(room) {
     player.interactHeld = false;
     player.coyoteTime = 0.12;
     player.jumpBuffer = 0;
+    player.jumpsUsed = 0;
     player.jumpHeld = false;
     player.attackHeld = false;
+    player.reviveProgress = 0;
     player.input = { left: false, right: false, jump: false, attack: false, interact: false };
   });
 }
@@ -376,8 +590,10 @@ function respawnPlayer(player, room) {
   player.interactHeld = false;
   player.coyoteTime = 0.12;
   player.jumpBuffer = 0;
+  player.jumpsUsed = 0;
   player.jumpHeld = false;
   player.attackHeld = false;
+  player.reviveProgress = 0;
   player.input = { left: false, right: false, jump: false, attack: false, interact: false };
 }
 
@@ -394,7 +610,8 @@ function handlePlayerDeath(player, room) {
   player.health = 0;
   player.atDoor = false;
   player.input = { left: false, right: false, jump: false, attack: false, interact: false };
-  room.lootNotice = `${player.name} is down · reach a checkpoint to revive`;
+  player.reviveProgress = 0;
+  room.lootNotice = `${player.name} is down · hold E nearby to revive`;
   room.lootNoticeExpiresAt = Date.now() + 3600;
 
   if ([...room.players.values()].every((roomPlayer) => roomPlayer.lives <= 0)) {
@@ -407,51 +624,72 @@ function handlePlayerDeath(player, room) {
 }
 
 function send(socket, payload) {
-  if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
+  if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
 }
 
 function publicState(room) {
   const level = levels[room.levelIndex];
+  const chapter = room.mode === "story" ? storyChapters[room.levelIndex] : null;
   return {
     type: "state",
     code: room.code,
     started: room.started,
     hostId: room.hostId,
+    mode: room.mode,
     levelIndex: room.levelIndex,
     checkpointLevel: room.checkpointIndex + 1,
     nextCheckpointLevel: getNextCheckpointLevel(room.levelIndex),
     isCheckpointLevel: isCheckpointLevel(room.levelIndex),
-    levelCount: levels.length,
+    levelCount: room.mode === "story" ? storyChapters.length : levels.length,
     levelName: level.name,
     theme: level.theme,
+    chapter: chapter ? {
+      number: room.levelIndex + 1,
+      count: storyChapters.length,
+      title: chapter.title,
+      intro: room.difficulty.playerCount === 1 && chapter.soloIntro ? chapter.soloIntro : chapter.intro,
+      objective: room.difficulty.playerCount > 1 && chapter.coopObjective ? chapter.coopObjective : chapter.objective,
+      bossName: chapter.bossName,
+    } : null,
     worldWidth: level.width,
     doorX: level.doorX,
-    keyX: level.key.x,
-    keyY: level.key.y,
-    keyAvailable: !room.keyCollected && room.bossLoot === null && room.enemies.every((enemy) => enemy.health <= 0),
+    keyX: (room.keys ?? []).find((key) => !key.collected)?.x ?? level.key.x,
+    keyY: (room.keys ?? []).find((key) => !key.collected)?.y ?? level.key.y,
+    keyAvailable: !room.keyCollected && room.switchesSolved && room.bossLoot === null
+      && room.enemies.every((enemy) => enemy.health <= 0),
     keyCollected: room.keyCollected,
+    keys: room.keys ?? [],
+    switches: room.switches ?? [],
+    switchesSolved: room.switchesSolved ?? false,
+    projectiles: room.projectiles ?? [],
+    bossAttacks: room.bossAttacks ?? [],
+    hazards: level.hazards ?? [],
     completed: room.completed,
     difficulty: room.difficulty,
     enemyCount: room.enemies.filter((enemy) => enemy.health > 0).length,
-    chests: room.chests.map(({ loot, ...chest }) => chest),
+    chests: room.chests.map(({ loot, ...chest }) => ({ ...chest, rarity: loot.rarity, role: loot.role })),
     hearts: room.hearts.filter((heart) => !heart.collected),
     bossLoot: room.bossLoot,
+    storyBeat: room.storyBeat?.expiresAt > Date.now() ? room.storyBeat : null,
     lootNotice: room.lootNoticeExpiresAt > Date.now() ? room.lootNotice : null,
-    players: [...room.players.values()].map(({ socket, input, jumpHeld, attackHeld, attackCooldown, invulnerable, ...player }) => player),
+    players: [...room.players.values()].map(({
+      socket, sessionToken, disconnectedUntil, lastEmoteAt, input, jumpHeld, attackHeld, attackCooldown, invulnerable, ...player
+    }) => ({ ...player, connected: socket?.readyState === WebSocket.OPEN })),
     enemies: room.enemies.map(({ minX, maxX, attackCooldown, loot, ...enemy }) => enemy),
-    platforms: level.platforms,
+    platforms: room.platforms ?? level.platforms,
   };
 }
 
 function broadcast(room) {
   const message = JSON.stringify(publicState(room));
   for (const player of room.players.values()) {
-    if (player.socket.readyState === WebSocket.OPEN) player.socket.send(message);
+    if (player.socket?.readyState === WebSocket.OPEN) player.socket.send(message);
   }
+  persistRoom(room);
 }
 
-function fail(socket, message) {
-  send(socket, { type: "error", message });
+function fail(socket, message, scope = null) {
+  send(socket, { type: "error", message, scope });
 }
 
 function playersCanTrade(first, second) {
@@ -585,7 +823,7 @@ function handleTradeMessage(socket, room, player, payload) {
     if (item.type === "weapon") {
       for (const weapon of player.inventory.items) if (weapon.type === "weapon") weapon.equipped = false;
       item.equipped = true;
-    } else {
+    } else if (item.type === "armor") {
       item.equipped = !item.equipped;
     }
     broadcast(room);
@@ -613,6 +851,9 @@ function enterRoom(socket, room, name) {
     health: 3,
     lives: 3,
     atDoor: false,
+    sessionToken: randomUUID(),
+    disconnectedUntil: null,
+    lastEmoteAt: 0,
     invulnerable: 0,
     attackCooldown: 0,
     attackFlash: 0,
@@ -624,6 +865,8 @@ function enterRoom(socket, room, name) {
     facing: 1,
     coyoteTime: 0.12,
     jumpBuffer: 0,
+    jumpsUsed: 0,
+    reviveProgress: 0,
     inventory: null,
     tradeId: null,
   };
@@ -636,12 +879,36 @@ function enterRoom(socket, room, name) {
   }
   socket.roomCode = room.code;
   socket.playerId = id;
-  send(socket, { type: "joined", id, code: room.code });
+  send(socket, { type: "joined", id, code: room.code, sessionToken: player.sessionToken });
   broadcast(room);
+  persistRoom(room, true);
 }
 
 function handleMessage(socket, payload) {
   if (!payload || typeof payload !== "object") return;
+
+  if (payload.type === "resume") {
+    if (socket.roomCode) return fail(socket, "You are already in a room.");
+    const code = String(payload.code ?? "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+    const room = rooms.get(code);
+    const player = [...(room?.players.values() ?? [])].find((entry) => entry.sessionToken === payload.token);
+    if (!room || !player || (player.disconnectedUntil && player.disconnectedUntil < Date.now())) {
+      return fail(socket, "That game session has expired.");
+    }
+    if (player.socket?.readyState === WebSocket.OPEN) return fail(socket, "That player is already connected.", "resume-pending");
+    player.socket = socket;
+    player.disconnectedUntil = null;
+    player.input = { left: false, right: false, jump: false, attack: false, interact: false };
+    player.jumpHeld = false;
+    player.attackHeld = false;
+    player.interactHeld = false;
+    socket.roomCode = room.code;
+    socket.playerId = player.id;
+    send(socket, { type: "joined", id: player.id, code: room.code, sessionToken: player.sessionToken, reconnected: true });
+    broadcast(room);
+    persistRoom(room, true);
+    return;
+  }
 
   if (payload.type === "create") {
     if (socket.roomCode) return fail(socket, "You are already in a room.");
@@ -652,6 +919,7 @@ function handleMessage(socket, payload) {
       hostId: null,
       players: new Map(),
       started: false,
+      mode: "story",
       levelIndex: 0,
       checkpointIndex: 0,
       keyCollected: false,
@@ -661,6 +929,9 @@ function handleMessage(socket, payload) {
       chests: makeChests(0, difficulty.chestCount),
       hearts: makeHearts(0),
       bossLoot: null,
+      bossAttacks: [],
+      storyBeat: null,
+      storyEvents: {},
       lootNotice: null,
       lootNoticeExpiresAt: 0,
       tradeInvites: new Map(),
@@ -687,6 +958,24 @@ function handleMessage(socket, payload) {
   const player = room?.players.get(socket.playerId);
   if (!room || !player) return;
 
+  if (payload.type === "leave") {
+    removePlayer(room, player.id);
+    socket.roomCode = null;
+    socket.playerId = null;
+    return;
+  }
+
+  if (payload.type === "emote") {
+    const emoteText = quickEmotes.get(payload.emote);
+    if (!emoteText) return fail(socket, "That quick message is not available.", "emote");
+    const now = Date.now();
+    if (now - player.lastEmoteAt < 1000) return fail(socket, "Wait a moment before sending another.", "emote");
+    player.lastEmoteAt = now;
+    const message = { type: "emote", playerId: player.id, text: emoteText };
+    for (const roomPlayer of room.players.values()) send(roomPlayer.socket, message);
+    return;
+  }
+
   if (payload.type.startsWith("trade-") || payload.type === "equip-item") {
     handleTradeMessage(socket, room, player, payload);
     return;
@@ -697,6 +986,12 @@ function handleMessage(socket, payload) {
     if (room.started) return;
     room.started = true;
     resetLevel(room);
+    broadcast(room);
+  } else if (payload.type === "set-mode") {
+    if (room.hostId !== player.id) return fail(socket, "Only the host can change the quest mode.");
+    if (room.started) return fail(socket, "The quest mode cannot be changed after the quest starts.");
+    if (payload.mode !== "story" && payload.mode !== "endless") return fail(socket, "That quest mode is not available.");
+    room.mode = payload.mode;
     broadcast(room);
   } else if (payload.type === "input") {
     player.input = {
@@ -709,41 +1004,76 @@ function handleMessage(socket, payload) {
   }
 }
 
-function leaveRoom(socket) {
-  const room = rooms.get(socket.roomCode);
-  if (!room) return;
-  const player = room.players.get(socket.playerId);
+function cancelPlayerInteractions(room, playerId, playerName, reason) {
+  const player = room.players.get(playerId);
   if (player?.tradeId) {
     const trade = room.trades.get(player.tradeId);
-    if (trade) cancelTrade(room, trade, `${player.name} left. Trade cancelled.`);
+    if (trade) cancelTrade(room, trade, `${playerName} ${reason} Trade cancelled.`);
   }
   for (const [requestId, invite] of room.tradeInvites) {
-    if (invite.fromId === socket.playerId || invite.toId === socket.playerId) {
+    if (invite.fromId === playerId || invite.toId === playerId) {
       room.tradeInvites.delete(requestId);
-      const otherId = invite.fromId === socket.playerId ? invite.toId : invite.fromId;
+      const otherId = invite.fromId === playerId ? invite.toId : invite.fromId;
       const other = room.players.get(otherId);
-      if (other) send(other.socket, { type: "trade-result", message: "Trade invite cancelled because a player left." });
+      if (other) send(other.socket, { type: "trade-result", message: `${playerName} ${reason} Trade invite cancelled.` });
     }
   }
-  room.players.delete(socket.playerId);
+}
+
+function removePlayer(room, playerId) {
+  const player = room.players.get(playerId);
+  if (!player) return;
+  cancelPlayerInteractions(room, playerId, player.name, "left.");
+  room.players.delete(playerId);
   if (room.players.size === 0) {
     rooms.delete(room.code);
+    clearTimeout(room.persistTimer);
+    deletePersistedRoom(room.code);
     return;
   }
-  if (room.hostId === socket.playerId) room.hostId = room.players.keys().next().value;
+  if (room.hostId === playerId) {
+    room.hostId = [...room.players.values()].find((entry) => entry.socket?.readyState === WebSocket.OPEN)?.id
+      ?? room.players.keys().next().value;
+  }
   if (!room.started) {
     room.difficulty = difficultyFor(room.players.size);
     room.enemies = makeMonsters(room.levelIndex, room.difficulty);
     room.chests = makeChests(room.levelIndex, room.difficulty.chestCount);
   }
   broadcast(room);
+  persistRoom(room, true);
+}
+
+function disconnectPlayer(socket) {
+  const room = rooms.get(socket.roomCode);
+  const player = room?.players.get(socket.playerId);
+  if (!room || !player || player.socket !== socket) return;
+  cancelPlayerInteractions(room, player.id, player.name, "disconnected.");
+  player.socket = null;
+  player.disconnectedUntil = Date.now() + reconnectGraceMs;
+  player.input = { left: false, right: false, jump: false, attack: false, interact: false };
+  socket.roomCode = null;
+  socket.playerId = null;
+  broadcast(room);
+  persistRoom(room, true);
+}
+
+function removeExpiredPlayers() {
+  const now = Date.now();
+  for (const room of rooms.values()) {
+    for (const player of room.players.values()) {
+      if (!player.socket && player.disconnectedUntil && player.disconnectedUntil <= now) {
+        removePlayer(room, player.id);
+      }
+    }
+  }
 }
 
 const server = createServer(async (request, response) => {
   const pathname = new URL(request.url, "http://localhost").pathname;
   if (pathname === "/health") {
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ ok: true, rooms: rooms.size }));
+    response.end(JSON.stringify({ ok: true, rooms: rooms.size, reconnectPersistence: Boolean(redisClient?.isReady) }));
     return;
   }
 
@@ -778,11 +1108,11 @@ sockets.on("connection", (socket) => {
       fail(socket, "That message could not be understood.");
     }
   });
-  socket.on("close", () => leaveRoom(socket));
+  socket.on("close", () => disconnectPlayer(socket));
 });
 
 function updatePlayer(player, room, level, delta) {
-  if (player.lives <= 0 || player.atDoor || room.completed) return;
+  if (!player.socket || player.lives <= 0 || player.atDoor || room.completed) return;
   player.invulnerable = Math.max(0, player.invulnerable - delta);
   player.attackCooldown = Math.max(0, player.attackCooldown - delta);
   player.attackFlash = Math.max(0, player.attackFlash - delta);
@@ -804,23 +1134,36 @@ function updatePlayer(player, room, level, delta) {
   player.y += player.vy * delta;
   player.grounded = false;
   if (player.vy >= 0) {
-    for (const platform of level.platforms) {
+    for (const platform of room.platforms ?? level.platforms) {
       const overlaps = player.x + 28 > platform.x && player.x < platform.x + platform.width;
       const crossedTop = previousBottom <= platform.y && player.y + 36 >= platform.y;
-      if (overlaps && crossedTop) {
+      if (overlaps && crossedTop && (platform.fallingTimer === null || platform.fallingTimer < 0.24)) {
         player.y = platform.y - 36;
         player.vy = 0;
         player.grounded = true;
+        player.jumpsUsed = 0;
+        if (platform.falling && platform.fallingTimer === null) platform.fallingTimer = 0;
       }
     }
   }
   if (player.grounded) player.coyoteTime = 0.12;
   else player.coyoteTime = Math.max(0, player.coyoteTime - delta);
-  if (player.jumpBuffer > 0 && player.coyoteTime > 0) {
+  const hasDoubleJump = player.inventory.items.some((item) => item.type === "ability" && item.ability === "double-jump");
+  const jumpCount = player.jumpBuffer > 0
+    ? nextJumpCount(player.jumpsUsed, player.grounded, player.coyoteTime, hasDoubleJump)
+    : null;
+  if (jumpCount !== null) {
     player.vy = -560;
     player.grounded = false;
     player.coyoteTime = 0;
     player.jumpBuffer = 0;
+    player.jumpsUsed = jumpCount;
+  }
+
+  const hazard = (level.hazards ?? []).find((entry) => overlapsHazard(player, entry));
+  if (hazard && player.invulnerable <= 0) {
+    damagePlayer(player, room, hazard.type === "lava" ? 1.5 : 1);
+    if (player.lives <= 0) return;
   }
   if (player.y > 580) {
     player.health -= 1;
@@ -844,7 +1187,32 @@ function updatePlayer(player, room, level, delta) {
       .filter((enemy) => (enemy.x - player.x) * player.facing >= -8 && Math.abs(enemy.x - player.x) <= 68)
       .sort((first, second) => Math.abs(first.x - player.x) - Math.abs(second.x - player.x))[0];
     if (target) {
+      if (blocksFrontalAttack(target, player.facing)) {
+        room.lootNotice = "The frontal shield blocked your hit";
+        room.lootNoticeExpiresAt = Date.now() + 1300;
+        player.attackHeld = player.input.attack;
+        return;
+      }
       target.health = Math.max(0, target.health - equippedWeaponDamage(player));
+      if (target.health === 0 && target.splitOnDeath) {
+        target.splitOnDeath = false;
+        for (const direction of [-1, 1]) {
+          room.enemies.push({
+            ...target,
+            id: randomUUID(),
+            x: Math.max(target.minX + 8, Math.min(target.maxX - 8, target.x + direction * 24)),
+            width: 26,
+            health: 2,
+            maxHealth: 2,
+            type: "ground",
+            splitOnDeath: false,
+            loot: null,
+            boss: false,
+            flying: false,
+            attackCooldown: 0.3,
+          });
+        }
+      }
       if (target.boss && target.health === 0 && target.loot) {
         room.bossLoot = {
           x: target.x + target.width / 2,
@@ -853,6 +1221,9 @@ function updatePlayer(player, room, level, delta) {
           name: target.loot.name,
           damage: target.loot.damage,
           armor: target.loot.armor,
+          ability: target.loot.ability,
+          role: target.loot.role,
+          rarity: target.loot.rarity ?? "epic",
         };
       }
     }
@@ -874,13 +1245,18 @@ function updatePlayer(player, room, level, delta) {
   if (player.input.interact && !player.interactHeld) interactWithLevel(player, room);
   player.interactHeld = player.input.interact;
 
-  if (!room.keyCollected && room.bossLoot === null && room.enemies.every((enemy) => enemy.health <= 0)
-    && Math.abs(player.x + 14 - level.key.x) < 30 && Math.abs(player.y + 18 - level.key.y) < 48) {
-    room.keyCollected = true;
+  if (!room.keyCollected && room.bossLoot === null && room.switchesSolved
+    && room.enemies.every((enemy) => enemy.health <= 0)) {
+    const key = room.keys.find((entry) => !entry.collected
+      && Math.abs(player.x + 14 - entry.x) < 30 && Math.abs(player.y + 18 - entry.y) < 48);
+    if (key) {
+      key.collected = true;
+      room.keyCollected = room.keys.every((entry) => entry.collected);
+    }
   }
 
   if (player.x + 28 >= level.doorX) {
-    if (room.keyCollected) {
+    if (room.keyCollected && room.switchesSolved) {
       player.atDoor = true;
       player.x = level.doorX - 28;
     } else {
@@ -893,17 +1269,28 @@ function updatePlayer(player, room, level, delta) {
 function updateMonster(monster, room, delta) {
   if (monster.health <= 0) return;
   monster.attackCooldown = Math.max(0, monster.attackCooldown - delta);
+  monster.rangedCooldown = Math.max(0, monster.rangedCooldown - delta);
   const target = [...room.players.values()]
-    .filter((player) => !player.atDoor && player.health > 0 && player.lives > 0)
+    .filter((player) => player.socket && !player.atDoor && player.health > 0 && player.lives > 0)
     .sort((first, second) => Math.abs(first.x - monster.x) - Math.abs(second.x - monster.x))[0];
-  if (target && Math.abs(target.x - monster.x) < (monster.flying ? 260 : 210)) {
-    monster.direction = target.x < monster.x ? -1 : 1;
+  const horizontalDistance = target ? target.x - monster.x : 0;
+  if (monster.bossPattern && updateBossSpecial(monster, room, target, delta)) return;
+  if (target && Math.abs(horizontalDistance) < (monster.flying ? 260 : 330)) {
+    if (monster.type === "ranged" && Math.abs(horizontalDistance) < 150) {
+      monster.direction = horizontalDistance < 0 ? 1 : -1;
+    } else {
+      monster.direction = horizontalDistance < 0 ? -1 : 1;
+    }
   } else if (monster.x <= monster.minX || monster.x >= monster.maxX) {
     monster.direction *= -1;
   }
-  const pursuitDistance = monster.flying ? 260 : 210;
+  const pursuitDistance = monster.flying ? 260 : monster.type === "ranged" ? 280 : 210;
   const pursuing = target && Math.abs(target.x - monster.x) < pursuitDistance;
-  const speed = monster.flying ? (pursuing ? 76 : 42) : (pursuing ? 48 : 25);
+  const rangedInRange = monster.type === "ranged" && target
+    && Math.abs(horizontalDistance) < 330 && Math.abs(target.y - monster.y) < 72;
+  const speed = monster.type === "ranged"
+    ? Math.abs(horizontalDistance) < 150 ? 52 : Math.abs(horizontalDistance) > 280 ? 48 : 0
+    : monster.flying ? (pursuing ? 76 : 42) : (pursuing ? 48 : 25);
   monster.x = Math.max(monster.minX, Math.min(monster.maxX, monster.x + monster.direction * speed * delta));
   if (monster.flying) {
     monster.phase += delta * (pursuing ? 2.5 : 1.8);
@@ -913,23 +1300,38 @@ function updateMonster(monster, room, delta) {
     monster.y += Math.max(-verticalSpeed * delta, Math.min(verticalSpeed * delta, targetY - monster.y));
   }
 
+  if (rangedInRange) {
+    if (monster.rangedCooldown <= 0) {
+      const direction = target.x < monster.x ? -1 : 1;
+      const originY = monster.y + 18;
+      room.projectiles.push({
+        id: randomUUID(),
+        x: monster.x + monster.width / 2,
+        y: originY,
+        vx: direction * 240,
+        vy: Math.max(-100, Math.min(100, (target.y + 18 - originY) * 0.8)),
+        life: 2.2,
+        damage: 0.8,
+      });
+      monster.rangedCooldown = 1.8;
+    }
+    return;
+  }
+
   const attackRange = monster.boss ? 50 : monster.flying ? 42 : 34;
   const verticalRange = monster.flying ? 58 : 48;
   if (!target || monster.attackCooldown > 0 || Math.abs(target.y - monster.y) > verticalRange || Math.abs(target.x - monster.x) > attackRange) return;
   monster.attackCooldown = monster.boss ? 1.2 : 0.9;
-  if (target.invulnerable > 0) return;
   const incomingDamage = Math.max(0.5, (monster.boss ? 2 : 1) - armorValue(target) * 0.5);
-  target.health -= incomingDamage * room.difficulty.enemyDamageMultiplier;
-  target.invulnerable = 1.15;
-  target.x = Math.max(0, Math.min(levels[room.levelIndex].width - 28, target.x + (target.x < monster.x ? -26 : 26)));
-  if (target.health <= 0) {
-    handlePlayerDeath(target, room);
-  }
+  damagePlayer(target, room, incomingDamage * room.difficulty.enemyDamageMultiplier,
+    target.x < monster.x ? -26 : 26);
 }
 
 function interactWithLevel(player, room) {
   const isNear = (object) => Math.abs(player.x + 14 - object.x) < 62
     && Math.abs(player.y + 18 - object.y) < 54;
+  if ((room.switches ?? []).some(isNear)
+    || [...room.players.values()].some((target) => target.lives <= 0 && target.id !== player.id && isNear(target))) return;
   const chest = room.chests.find((entry) => !entry.opened && isNear(entry));
   if (chest) {
     chest.opened = true;
@@ -942,9 +1344,265 @@ function interactWithLevel(player, room) {
   }
 }
 
+function damagePlayer(player, room, damage, knockback = 0) {
+  if (player.invulnerable > 0 || player.lives <= 0) return;
+  player.health -= damage;
+  player.invulnerable = 1.15;
+  if (knockback) player.x = Math.max(0, Math.min(levels[room.levelIndex].width - 28, player.x + knockback));
+  if (player.health <= 0) handlePlayerDeath(player, room);
+}
+
+function finishBossAction(monster, cooldown) {
+  monster.bossAction = "idle";
+  monster.specialTimer = 0;
+  monster.specialCooldown = cooldown;
+}
+
+function spawnRootAttacks(room, target) {
+  room.bossAttacks ??= [];
+  for (const offset of [-42, 0, 42]) {
+    room.bossAttacks.push({
+      id: randomUUID(),
+      x: Math.max(18, Math.min(1150, target.x + 14 + offset - 19)),
+      y: 470,
+      width: 38,
+      height: 30,
+      warning: 0.72,
+      life: 0.48,
+      hitPlayerIds: [],
+    });
+  }
+}
+
+function launchEmberVolley(monster, room, target) {
+  const originX = monster.x + monster.width / 2;
+  const originY = monster.y + 14;
+  const aimAngle = Math.atan2(target.y + 18 - originY, target.x + 14 - originX);
+  for (const spread of [-0.3, 0, 0.3]) {
+    const angle = aimAngle + spread;
+    const speed = 250;
+    room.projectiles.push({
+      id: randomUUID(),
+      type: "ember",
+      x: originX,
+      y: originY,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed,
+      life: 2.1,
+      damage: 0.9 * room.difficulty.enemyDamageMultiplier,
+    });
+  }
+}
+
+function updateBossSpecial(monster, room, target, delta) {
+  monster.specialCooldown = Math.max(0, (monster.specialCooldown ?? 0) - delta);
+  monster.specialTimer ??= 0;
+  monster.bossAction ??= "idle";
+
+  if (!target && monster.bossAction.endsWith("-windup")) {
+    finishBossAction(monster, 1);
+    return false;
+  }
+
+  if (monster.bossAction === "charge") {
+    const previousX = monster.x;
+    monster.direction = monster.specialDirection;
+    monster.x = Math.max(monster.minX, Math.min(monster.maxX, monster.x + monster.direction * 270 * delta));
+    for (const player of room.players.values()) {
+      if (!player.socket || player.lives <= 0 || player.atDoor
+        || monster.specialHitPlayerIds?.includes(player.id)
+        || player.x + 28 <= monster.x || player.x >= monster.x + monster.width
+        || player.y + 36 <= monster.y || player.y >= monster.y + 40) continue;
+      damagePlayer(player, room, 1.5 * room.difficulty.enemyDamageMultiplier, monster.direction * 52);
+      monster.specialHitPlayerIds ??= [];
+      monster.specialHitPlayerIds.push(player.id);
+    }
+    monster.specialTimer -= delta;
+    if (monster.specialTimer <= 0 || monster.x === previousX
+      || monster.x === monster.minX || monster.x === monster.maxX) finishBossAction(monster, 3.2);
+    return true;
+  }
+
+  if (monster.bossAction.endsWith("-windup")) {
+    monster.specialTimer -= delta;
+    if (monster.specialTimer > 0) return true;
+    if (monster.bossAction === "charge-windup") {
+      monster.bossAction = "charge";
+      monster.specialTimer = 0.58;
+      monster.specialHitPlayerIds = [];
+    } else if (monster.bossAction === "roots-windup") {
+      spawnRootAttacks(room, target);
+      finishBossAction(monster, 4.1);
+    } else {
+      launchEmberVolley(monster, room, target);
+      finishBossAction(monster, 3.6);
+    }
+    return true;
+  }
+
+  if (!target) return false;
+  if (monster.specialCooldown > 0) return false;
+  const distance = Math.abs(target.x - monster.x);
+  const verticalDistance = Math.abs(target.y - monster.y);
+  if (monster.bossPattern === "charge" && distance < 250 && verticalDistance < 68) {
+    monster.bossAction = "charge-windup";
+    monster.specialTimer = 0.72;
+    monster.specialDirection = target.x < monster.x ? -1 : 1;
+    monster.direction = monster.specialDirection;
+    return true;
+  }
+  if (monster.bossPattern === "roots" && distance < 370 && verticalDistance < 100) {
+    monster.bossAction = "roots-windup";
+    monster.specialTimer = 0.66;
+    return true;
+  }
+  if (monster.bossPattern === "ember-volley" && distance < 430) {
+    monster.bossAction = "ember-windup";
+    monster.specialTimer = 0.7;
+    return true;
+  }
+  return false;
+}
+
+function updateBossAttacks(room, delta) {
+  for (const attack of room.bossAttacks ?? []) {
+    if (attack.warning > 0) {
+      attack.warning = Math.max(0, attack.warning - delta);
+      continue;
+    }
+    attack.life -= delta;
+    for (const player of room.players.values()) {
+      if (!player.socket || player.lives <= 0 || player.atDoor || attack.hitPlayerIds.includes(player.id)
+        || !overlapsHazard(player, attack)) continue;
+      damagePlayer(player, room, 1.1 * room.difficulty.enemyDamageMultiplier);
+      attack.hitPlayerIds.push(player.id);
+    }
+  }
+  room.bossAttacks = (room.bossAttacks ?? []).filter((attack) => attack.warning > 0 || attack.life > 0);
+}
+
+function updateStoryProgress(room) {
+  if (room.mode !== "story" || room.completed) return;
+  room.storyEvents ??= {};
+  const boss = room.enemies.find((enemy) => enemy.boss);
+  if (boss?.health <= 0 && !room.storyEvents.bossDefeated) {
+    room.storyEvents.bossDefeated = true;
+    const lines = [
+      "The Cloverguard is down! The ward seal is yours—find the key.",
+      "The guardian's roots are quiet. The path to Emberstone is open.",
+      "The last seal is free! Gather together at the door.",
+    ];
+    room.storyBeat = {
+      id: `${room.levelIndex}:boss-defeated`,
+      speaker: "RILL · TRAIL GUIDE",
+      text: lines[room.levelIndex],
+      expiresAt: Date.now() + 5200,
+    };
+  } else if (room.levelIndex === 0 && !room.storyEvents.midpoint
+    && [...room.players.values()].some((player) => player.lives > 0 && player.x >= 570)) {
+    room.storyEvents.midpoint = true;
+    room.storyBeat = {
+      id: `${room.levelIndex}:midpoint`,
+      speaker: "RILL · TRAIL GUIDE",
+      text: "The guardian carries the ward seal. Stay sharp—the trail narrows ahead.",
+      expiresAt: Date.now() + 5200,
+    };
+  } else if (room.levelIndex === 1 && room.switches.length && room.switchesSolved
+    && !room.storyEvents.switchesSolved) {
+    room.storyEvents.switchesSolved = true;
+    room.storyBeat = {
+      id: `${room.levelIndex}:switches-solved`,
+      speaker: "RILL · TRAIL GUIDE",
+      text: "Both runes answer! The forest has revealed the trail key.",
+      expiresAt: Date.now() + 5200,
+    };
+  } else if (room.levelIndex === 2 && boss && boss.health > 0
+    && boss.health <= boss.maxHealth / 2 && !room.storyEvents.bossHalfHealth) {
+    room.storyEvents.bossHalfHealth = true;
+    room.storyBeat = {
+      id: `${room.levelIndex}:boss-half-health`,
+      speaker: "RILL · TRAIL GUIDE",
+      text: "The guardian is losing its grip—watch for the ember volley, then strike!",
+      expiresAt: Date.now() + 5200,
+    };
+  }
+}
+
+function updateRoomPlatforms(room, delta) {
+  room.simTime = (room.simTime ?? 0) + delta;
+  for (const platform of room.platforms ?? []) {
+    if (platform.moving) {
+      platform.x = platform.baseX + Math.sin(room.simTime * 1.15 + platform.phase) * platform.moveRange;
+    }
+    if (platform.fallingTimer === null) continue;
+    platform.fallingTimer += delta;
+    if (platform.fallingTimer > 0.24) platform.y += 350 * delta;
+    if (platform.y > platform.baseY + 150) {
+      platform.y = platform.baseY;
+      platform.fallingTimer = null;
+    }
+  }
+}
+
+function updateCoopPuzzle(room) {
+  if (room.switchesSolved || room.switches.length < 2) return;
+  const players = [...room.players.values()].map((player) => ({
+    id: player.id,
+    x: player.x + 14,
+    y: player.y + 18,
+    alive: player.socket && player.lives > 0,
+    interacting: player.input.interact,
+  }));
+  if (!hasSimultaneousSwitchPress(players, room.switches)) return;
+  room.switchesSolved = true;
+  room.lootNotice = "Both switches activated · find both keys";
+  room.lootNoticeExpiresAt = Date.now() + 3600;
+}
+
+function updateRevives(room, delta) {
+  const downedPlayers = [...room.players.values()].filter((player) => player.lives <= 0);
+  for (const target of downedPlayers) {
+    const rescuer = [...room.players.values()].find((player) => player.id !== target.id
+      && player.socket && player.lives > 0 && player.input.interact
+      && Math.abs(player.x + 14 - (target.x + 14)) < 54
+      && Math.abs(player.y + 18 - (target.y + 18)) < 54);
+    target.reviveProgress = advanceReviveProgress(target.reviveProgress ?? 0, Boolean(rescuer), delta);
+    if (target.reviveProgress < 3) continue;
+    target.lives = 1;
+    target.health = 2;
+    target.atDoor = false;
+    target.invulnerable = 1.5;
+    target.reviveProgress = 0;
+    target.vx = 0;
+    target.vy = 0;
+    target.input = { left: false, right: false, jump: false, attack: false, interact: false };
+    room.lootNotice = `${target.name} was revived`;
+    room.lootNoticeExpiresAt = Date.now() + 3200;
+  }
+  for (const player of room.players.values()) {
+    if (player.lives > 0) player.reviveProgress = 0;
+  }
+}
+
+function updateProjectiles(room, delta) {
+  for (const projectile of room.projectiles ?? []) {
+    projectile.x += projectile.vx * delta;
+    projectile.y += projectile.vy * delta;
+    projectile.life -= delta;
+    const target = [...room.players.values()].find((player) => player.socket && player.lives > 0
+      && Math.abs(player.x + 14 - projectile.x) < 18
+      && Math.abs(player.y + 18 - projectile.y) < 24);
+    if (target) {
+      damagePlayer(target, room, projectile.damage, Math.sign(projectile.vx) * 32);
+      projectile.life = 0;
+    }
+  }
+  room.projectiles = (room.projectiles ?? []).filter((projectile) => projectile.life > 0);
+}
+
 function advanceRoom(room) {
   if (!room.started || room.completed || !room.keyCollected) return;
-  const livingPlayers = [...room.players.values()].filter((player) => player.lives > 0);
+  const livingPlayers = [...room.players.values()].filter((player) => player.socket && player.lives > 0);
   if (!livingPlayers.length) return;
   const downedPlayers = [...room.players.values()].filter((player) => player.lives <= 0);
   const rescuingAtCheckpoint = downedPlayers.length > 0 && isCheckpointLevel(room.levelIndex + 1);
@@ -952,7 +1610,8 @@ function advanceRoom(room) {
     ? livingPlayers.some((player) => player.atDoor)
     : livingPlayers.every((player) => player.atDoor);
   if (!reachedDoor) return;
-  if (room.levelIndex === levels.length - 1) {
+  const finalLevelIndex = room.mode === "story" ? storyChapters.length - 1 : levels.length - 1;
+  if (room.levelIndex === finalLevelIndex) {
     room.completed = true;
     return;
   }
@@ -978,8 +1637,14 @@ setInterval(() => {
   for (const room of rooms.values()) {
     if (!room.started) continue;
     const level = levels[room.levelIndex];
+    updateRoomPlatforms(room, delta);
     for (const player of room.players.values()) updatePlayer(player, room, level, delta);
     for (const monster of room.enemies) updateMonster(monster, room, delta);
+    updateBossAttacks(room, delta);
+    updateProjectiles(room, delta);
+    updateCoopPuzzle(room);
+    updateStoryProgress(room);
+    updateRevives(room, delta);
     advanceRoom(room);
     broadcast(room);
   }
@@ -987,6 +1652,22 @@ setInterval(() => {
 
 function updateLoop() {}
 
-server.listen(port, "0.0.0.0", () => {
-  console.log(`Pixel Quest is running at http://localhost:${port}`);
+setInterval(removeExpiredPlayers, 1000);
+
+async function startServer() {
+  if (redisClient) {
+    redisClient.on("error", (error) => console.error("Redis connection error.", error));
+    await redisClient.connect();
+    await restoreRooms();
+  } else {
+    console.warn("REDIS_URL is not set; room recovery will not survive a server restart.");
+  }
+  server.listen(port, "0.0.0.0", () => {
+    console.log(`Pixel Quest is running at http://localhost:${port}`);
+  });
+}
+
+startServer().catch((error) => {
+  console.error("Could not start the game server.", error);
+  process.exitCode = 1;
 });

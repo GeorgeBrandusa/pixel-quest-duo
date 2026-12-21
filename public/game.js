@@ -66,6 +66,10 @@ const ui = {
   count: document.querySelector("#crew-count"),
   lobbyDifficulty: document.querySelector("#lobby-difficulty"),
   lobbyDifficultyDetail: document.querySelector("#lobby-difficulty-detail"),
+  lobbyModeName: document.querySelector("#lobby-mode-name"),
+  lobbyModeDescription: document.querySelector("#lobby-mode-description"),
+  questModeControl: document.querySelector("#quest-mode-control"),
+  questMode: document.querySelector("#quest-mode"),
   players: document.querySelector("#player-list"),
   start: document.querySelector("#start-quest"),
   hostNote: document.querySelector("#host-note"),
@@ -82,6 +86,9 @@ const ui = {
   objective: document.querySelector("#objective-label"),
   loadingLevelIndex: document.querySelector("#loading-level-index"),
   loadingLevelName: document.querySelector("#loading-level-name"),
+  loadingTitle: document.querySelector("#loading-title"),
+  loadingCopy: document.querySelector("#loading-copy"),
+  loadingBoss: document.querySelector("#loading-boss"),
   gear: document.querySelector("#gear-summary"),
   health: document.querySelector("#game-health"),
   healthFill: document.querySelector("#health-fill"),
@@ -123,13 +130,45 @@ const ui = {
   soundSetting: document.querySelector("#sound-setting"),
   soundValue: document.querySelector("#sound-value"),
   testSound: document.querySelector("#test-sound"),
+  emoteFeedback: document.querySelector("#emote-feedback"),
+  storyDialogue: document.querySelector("#story-dialogue"),
+  storySpeaker: document.querySelector("#story-speaker"),
+  storyLine: document.querySelector("#story-line"),
+  radarPlayer: document.querySelector("#radar-player"),
+  radarTarget: document.querySelector("#radar-target"),
+  radarCopy: document.querySelector("#radar-copy"),
 };
 
+function loadSession() {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem("pixel-quest-session") ?? "null");
+    return typeof saved?.token === "string" && typeof saved?.code === "string" ? saved : null;
+  } catch (error) {
+    console.warn("Could not read the saved game session.", error);
+    return null;
+  }
+}
+
+function clearSavedSession() {
+  try {
+    sessionStorage.removeItem("pixel-quest-session");
+  } catch (error) {
+    console.warn("Could not clear the saved game session.", error);
+  }
+}
+
+const savedSession = loadSession();
 const state = {
   socket: null,
   id: null,
   room: null,
   snapshots: [],
+  sessionToken: savedSession?.token ?? null,
+  sessionCode: savedSession?.code ?? null,
+  connectionMode: null,
+  reconnectTimer: null,
+  reconnectDeadline: null,
+  reconnectAttempt: 0,
   keys: { left: false, right: false, jump: false, attack: false, interact: false },
   pressedCodes: new Set(),
   mouseAttack: false,
@@ -149,10 +188,17 @@ const state = {
   settingsReturnPaused: false,
   bindingAction: null,
   audioContext: null,
+  quickEmotes: new Map(),
+  storyBeatId: null,
+  effects: [],
+  shakeUntil: 0,
+  shakeMagnitude: 0,
+  lastFrameTime: null,
 };
 
 let loadingTimer = null;
 let mouseAttackReleaseTimer = null;
+let emoteCooldownTimer = null;
 
 function showScreen(name) {
   state.screen = name;
@@ -274,36 +320,130 @@ function setMessage(message) {
   ui.message.textContent = message;
 }
 
+function triggerImpact(x, y, kind) {
+  const settings = kind === "boss"
+    ? { count: 28, speed: 170, life: 0.8, shake: 9, duration: 460, colors: ["#f3c45d", "#ef6a4b", "#fff4d8"] }
+    : kind === "chest"
+      ? { count: 14, speed: 105, life: 0.55, shake: 2, duration: 120, colors: ["#f3c45d", "#fff4d8", "#95b87a"] }
+      : { count: 10, speed: 90, life: 0.42, shake: 4, duration: 180, colors: ["#ef6a4b", "#fff4d8", "#f3c45d"] };
+  for (let index = 0; index < settings.count; index += 1) {
+    const angle = Math.random() * Math.PI * 2;
+    const speed = settings.speed * (0.35 + Math.random() * 0.65);
+    state.effects.push({
+      x,
+      y,
+      vx: Math.cos(angle) * speed,
+      vy: Math.sin(angle) * speed - settings.speed * 0.25,
+      life: settings.life * (0.65 + Math.random() * 0.35),
+      maxLife: settings.life,
+      size: 2 + Math.floor(Math.random() * 3),
+      color: settings.colors[index % settings.colors.length],
+    });
+  }
+  state.shakeMagnitude = Math.max(state.shakeMagnitude, settings.shake);
+  state.shakeUntil = Math.max(state.shakeUntil, performance.now() + settings.duration);
+}
+
+function detectRoomImpacts(previous, current) {
+  for (const player of current.players) {
+    const oldPlayer = previous.players.find((entry) => entry.id === player.id);
+    if (oldPlayer && player.health < oldPlayer.health) triggerImpact(player.x + 14, player.y + 18, "hit");
+  }
+  for (const chest of current.chests) {
+    const oldChest = previous.chests.find((entry) => entry.x === chest.x && entry.y === chest.y);
+    if (chest.opened && oldChest && !oldChest.opened) triggerImpact(chest.x, chest.y - 12, "chest");
+  }
+  for (const enemy of current.enemies) {
+    if (!enemy.boss || enemy.health > 0) continue;
+    const oldEnemy = previous.enemies.find((entry) => entry.id === enemy.id);
+    if (oldEnemy?.health > 0) triggerImpact(enemy.x, enemy.y + 16, "boss");
+  }
+}
+
 function send(payload) {
   if (state.socket?.readyState === WebSocket.OPEN) state.socket.send(JSON.stringify(payload));
 }
 
+function expireSession(message) {
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  state.reconnectDeadline = null;
+  state.reconnectAttempt = 0;
+  state.sessionToken = null;
+  state.sessionCode = null;
+  state.joined = false;
+  clearSavedSession();
+  resetRoom();
+  setConnection("Session expired", "error");
+  setMessage(message);
+}
+
+function scheduleReconnect() {
+  if ((!state.joined && state.connectionMode !== "resume") || !state.sessionToken || state.reconnectTimer) return;
+  if (state.reconnectDeadline === null) state.reconnectDeadline = Date.now() + 45000;
+  const remaining = state.reconnectDeadline - Date.now();
+  if (remaining <= 0) {
+    expireSession("Your room could not be restored. Create or join a room to continue.");
+    return;
+  }
+  const delays = [500, 1000, 2000, 4000, 5000];
+  const delay = Math.min(delays[Math.min(state.reconnectAttempt, delays.length - 1)], remaining);
+  state.reconnectAttempt += 1;
+  setConnection("Reconnecting…", "error");
+  setMessage("Connection lost. Rejoining your room…");
+  if (state.room?.started) ui.objective.textContent = "Connection lost · reconnecting to your room…";
+  state.reconnectTimer = setTimeout(() => {
+    state.reconnectTimer = null;
+    connect({ type: "resume", code: state.sessionCode, token: state.sessionToken });
+  }, delay);
+}
+
 function connect(payload) {
   if (state.socket && state.socket.readyState <= WebSocket.OPEN) return;
-  setMessage("");
+  const isResume = payload.type === "resume";
+  state.connectionMode = isResume ? "resume" : "new";
+  setMessage(isResume ? "Reconnecting to your room…" : "Waking up the game server… Free-tier servers may take a little while.");
   ui.create.disabled = true;
   ui.join.disabled = true;
-  setConnection("Connecting…");
+  setConnection(isResume ? "Reconnecting…" : "Waking server…");
   state.leaving = false;
   const protocol = location.protocol === "https:" ? "wss:" : "ws:";
   const socket = new WebSocket(`${protocol}//${location.host}`);
   state.socket = socket;
   socket.addEventListener("open", () => {
+    if (state.connectionMode === "resume") setConnection("Restoring room…");
+    else setConnection("Joining room…");
     socket.send(JSON.stringify({ ...payload, name: ui.name.value.trim() || "Adventurer" }));
   });
   socket.addEventListener("message", (event) => {
     const message = JSON.parse(event.data);
     if (message.type === "joined") {
+      const wasJoined = state.joined;
       state.joined = true;
       state.id = message.id;
-      showScreen("lobby");
+      state.sessionToken = message.sessionToken;
+      state.sessionCode = message.code;
+      state.connectionMode = null;
+      state.reconnectAttempt = 0;
+      state.reconnectDeadline = null;
+      clearTimeout(state.reconnectTimer);
+      state.reconnectTimer = null;
+      try {
+        sessionStorage.setItem("pixel-quest-session", JSON.stringify({ token: message.sessionToken, code: message.code }));
+      } catch (error) {
+        console.warn("Could not save the game session.", error);
+      }
+      if (!wasJoined) showScreen("lobby");
       ui.activeCode.textContent = message.code;
       ui.loadingCode.textContent = message.code;
       setConnection("Connected", "connected");
       setMessage("");
+    } else if (message.type === "emote") {
+      state.quickEmotes.set(message.playerId, { text: message.text, expiresAt: Date.now() + 2600 });
     } else if (message.type === "state") {
       const previousSnapshot = state.snapshots.at(-1);
       if (previousSnapshot && previousSnapshot.room.levelIndex === message.levelIndex) {
+        detectRoomImpacts(previousSnapshot.room, message);
         const previousPlayer = previousSnapshot.room.players.find((player) => player.id === state.id);
         const currentPlayer = message.players.find((player) => player.id === state.id);
         if (previousPlayer && currentPlayer && currentPlayer.health < previousPlayer.health) playSound("hit");
@@ -332,6 +472,21 @@ function connect(payload) {
       state.tradeMessage = message.message;
       renderInventory(true);
     } else if (message.type === "error") {
+      if (message.scope === "emote") {
+        ui.emoteFeedback.textContent = message.message;
+        clearTimeout(emoteCooldownTimer);
+        emoteCooldownTimer = setTimeout(() => { ui.emoteFeedback.textContent = ""; }, 1800);
+        return;
+      }
+      if (message.scope === "resume-pending") {
+        socket.close();
+        return;
+      }
+      if (state.connectionMode === "resume") {
+        socket.close();
+        expireSession("Your room could not be restored. Create or join a room to continue.");
+        return;
+      }
       setMessage(message.message);
       if (!state.joined) {
         ui.create.disabled = false;
@@ -342,21 +497,23 @@ function connect(payload) {
     }
   });
   socket.addEventListener("error", () => {
-    if (!state.joined) setMessage("Couldn't reach the game server. Try again.");
+    if (!state.joined && state.connectionMode !== "resume") setMessage("Couldn't reach the game server. Try again.");
     setConnection("Connection trouble", "error");
     ui.create.disabled = false;
     ui.join.disabled = false;
   });
   socket.addEventListener("close", () => {
+    if (state.socket !== socket) return;
     if (state.leaving) return;
-    if (!state.joined) {
+    if (state.joined || state.connectionMode === "resume") {
+      state.socket = null;
+      scheduleReconnect();
+    } else {
       ui.create.disabled = false;
       ui.join.disabled = false;
       setConnection("Not connected");
       return;
     }
-    setMessage("You were disconnected from the room.");
-    resetRoom();
   });
 }
 
@@ -371,11 +528,40 @@ function renderRoom(room) {
   const partyNames = ["SOLO", "PAIR", "TRIO", "SQUAD"];
   ui.lobbyDifficulty.textContent = `${partyNames[room.difficulty.playerCount - 1]} · ${room.difficulty.name}`;
   ui.lobbyDifficultyDetail.textContent = `${room.chests.length} chest${room.chests.length === 1 ? "" : "s"} · ${room.enemyCount} monster${room.enemyCount === 1 ? "" : "s"}`;
+  const isStoryMode = room.mode === "story";
+  ui.lobbyModeName.textContent = isStoryMode ? "STORY CAMPAIGN" : "ENDLESS RUN";
+  ui.lobbyModeDescription.textContent = isStoryMode
+    ? "Three chapters · a shared adventure"
+    : `${room.levelCount} levels · survive as long as you can`;
+  ui.questMode.value = room.mode;
   ui.loadingCode.textContent = room.code;
-  ui.levelIndex.textContent = `LVL ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
+  ui.levelIndex.textContent = room.chapter
+    ? `CH ${String(room.chapter.number).padStart(2, "0")} / ${room.chapter.count}`
+    : `LVL ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
   ui.levelName.textContent = room.levelName;
-  ui.loadingLevelIndex.textContent = `WORLD ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
+  ui.loadingLevelIndex.textContent = room.chapter
+    ? `CHAPTER ${room.chapter.number} / ${room.chapter.count}`
+    : `WORLD ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
   ui.loadingLevelName.textContent = room.levelName;
+  ui.loadingTitle.textContent = room.chapter?.title ?? "Opening the trail";
+  ui.loadingCopy.textContent = room.chapter?.intro ?? "Gathering your crew at the ridge.";
+  ui.loadingBoss.hidden = !room.chapter;
+  ui.loadingBoss.textContent = room.chapter ? `GUARDIAN · ${room.chapter.bossName.toUpperCase()}` : "";
+  if (room.storyBeat) {
+    if (state.storyBeatId !== room.storyBeat.id) {
+      state.storyBeatId = room.storyBeat.id;
+      ui.storySpeaker.textContent = room.storyBeat.speaker;
+      ui.storyLine.textContent = room.storyBeat.text;
+      ui.storyDialogue.classList.remove("is-visible");
+      void ui.storyDialogue.offsetWidth;
+      ui.storyDialogue.classList.add("is-visible");
+    }
+    ui.storyDialogue.hidden = false;
+  } else {
+    state.storyBeatId = null;
+    ui.storyDialogue.hidden = true;
+    ui.storyDialogue.classList.remove("is-visible");
+  }
   ui.players.replaceChildren();
   for (const player of room.players) {
     const row = document.createElement("li");
@@ -384,7 +570,7 @@ function renderRoom(room) {
     swatch.className = "player-swatch";
     swatch.style.backgroundColor = player.color;
     const name = document.createElement("span");
-    name.textContent = player.name + (player.atDoor ? "  ✓" : "");
+    name.textContent = player.name + (player.atDoor ? "  ✓" : !player.connected ? "  · RECONNECTING" : "");
     const role = document.createElement("span");
     role.className = "player-role";
     role.textContent = player.id === room.hostId ? "HOST" : "PLAYER";
@@ -399,12 +585,22 @@ function renderRoom(room) {
   }
 
   const isHost = state.id === room.hostId;
+  ui.questModeControl.hidden = !isHost || room.started;
+  ui.questMode.disabled = !isHost || room.started;
   ui.start.hidden = room.started || !isHost;
   ui.hostNote.hidden = room.started;
+  ui.start.querySelector("span").textContent = isStoryMode ? "Begin the story" : "Start endless run";
   ui.hostNote.textContent = isHost
-    ? "You are the host. Share your code to invite up to 3 friends."
+    ? "Choose a mode, then share your code to invite up to 3 friends."
     : "The host will start the quest when the crew is ready.";
   const me = room.players.find((player) => player.id === state.id);
+  const radarPlayerX = me?.x ?? 0;
+  const nextKey = room.keys?.find((key) => !key.collected);
+  const radarTargetX = room.keyCollected ? room.doorX : nextKey?.x ?? room.keyX;
+  const radarArrow = radarTargetX > radarPlayerX + 18 ? "→" : radarTargetX < radarPlayerX - 18 ? "←" : "•";
+  ui.radarPlayer.style.left = `${Math.max(0, Math.min(100, radarPlayerX / room.worldWidth * 100))}%`;
+  ui.radarTarget.style.left = `${Math.max(0, Math.min(100, radarTargetX / room.worldWidth * 100))}%`;
+  ui.radarCopy.textContent = `${room.keyCollected ? "DOOR" : "KEY"} ${radarArrow}`;
   const aliveEnemies = room.enemies.filter((enemy) => enemy.health > 0).length;
   const health = Math.max(0, Math.min(3, me?.health ?? 3));
   const filledHearts = Math.ceil(health);
@@ -417,9 +613,23 @@ function renderRoom(room) {
   const weapon = items.find((item) => item.type === "weapon" && item.equipped);
   const armorParts = items.filter((item) => item.type === "armor" && item.equipped).map((item) => item.name);
   const armorLabel = armorParts.length ? armorParts.join(" · ").toUpperCase() : "NO ARMOR";
-  ui.gear.textContent = `${(weapon?.name ?? "NO WEAPON").toUpperCase()} · DMG ${weapon?.damage ?? 0} · ${armorLabel}`;
+  const mobilityUpgrade = items.some((item) => item.type === "ability" && item.ability === "double-jump");
+  ui.gear.textContent = `${(weapon?.name ?? "NO WEAPON").toUpperCase()} · DMG ${weapon?.damage ?? 0} · ${armorLabel}${mobilityUpgrade ? " · DOUBLE JUMP" : ""}`;
+  const isNear = (object) => Boolean(me && object
+    && Math.abs(me.x + 14 - object.x) < 70
+    && Math.abs(me.y + 18 - object.y) < 60);
+  const nearbyDowned = room.players.find((player) => player.id !== state.id && player.lives <= 0 && isNear(player));
+  const nearbySwitch = !room.switchesSolved && (room.switches ?? []).find(isNear);
   if (me?.lives === 0) {
-    ui.objective.textContent = `Down · waiting for a teammate to reach checkpoint ${String(room.nextCheckpointLevel).padStart(2, "0")}.`;
+    ui.objective.textContent = `DOWN · REVIVE ${Math.floor((me.reviveProgress ?? 0) / 3 * 100)}%`;
+  } else if (nearbyDowned) {
+    ui.objective.textContent = `Hold E to revive ${nearbyDowned.name} · ${Math.floor((nearbyDowned.reviveProgress ?? 0) / 3 * 100)}%`;
+  } else if (nearbySwitch) {
+    ui.objective.textContent = "Two players: hold E on both switches at once.";
+  } else if (!room.switchesSolved && room.switches?.length) {
+    ui.objective.textContent = "Find a teammate and activate both switches together.";
+  } else if (room.keys?.filter((key) => !key.collected).length > 1 && room.keyAvailable) {
+    ui.objective.textContent = `Find both keys · ${room.keys.filter((key) => !key.collected).length} remain`;
   } else if (room.lootNotice) {
     ui.objective.textContent = room.lootNotice.startsWith("CHECKPOINT")
       || room.lootNotice.startsWith("Back to checkpoint")
@@ -433,22 +643,25 @@ function renderRoom(room) {
     ui.objective.textContent = "Boss loot dropped. Claim it to reveal the key.";
   } else if (room.keyAvailable) {
     ui.objective.textContent = "The key is revealed. Find it, then reach the door.";
+  } else if (room.chapter && aliveEnemies > 0) {
+    ui.objective.textContent = `${room.chapter.objective} · ${aliveEnemies} left`;
   } else {
     ui.objective.textContent = `Defeat the monsters to find the key · ${aliveEnemies} left`;
   }
-  const isNear = (object) => Boolean(me && object
-    && Math.abs(me.x + 14 - object.x) < 70
-    && Math.abs(me.y + 18 - object.y) < 60);
   const nearbyChest = room.chests.find((chest) => !chest.opened && isNear(chest));
   const nearbyBossLoot = !nearbyChest && isNear(room.bossLoot);
-  ui.interactPrompt.hidden = !room.started || (!nearbyChest && !nearbyBossLoot);
-  ui.interactLabel.textContent = nearbyChest ? "OPEN CHEST" : "CLAIM BOSS LOOT";
+  ui.interactPrompt.hidden = !room.started || (!nearbyChest && !nearbyBossLoot && !nearbyDowned && !nearbySwitch);
+  ui.interactLabel.textContent = nearbyDowned ? `REVIVE ${nearbyDowned.name} · HOLD 3S`
+    : nearbySwitch ? "HOLD WITH A TEAMMATE"
+      : nearbyChest ? "OPEN CHEST" : "CLAIM BOSS LOOT";
   ui.overlay.hidden = !room.started || (!room.completed && !me?.atDoor);
   ui.finishHome.hidden = !room.completed;
   ui.pause.disabled = !room.started || room.completed;
   if (room.completed) {
-    ui.overlayTitle.textContent = "The crew made it!";
-    ui.overlayCopy.textContent = `All ${room.levelCount} trails crossed. One excellent team.`;
+    ui.overlayTitle.textContent = isStoryMode ? "The Clover Ward shines again!" : "The crew made it!";
+    ui.overlayCopy.textContent = isStoryMode
+      ? "With the three seals reunited, the trail beyond is yours to discover."
+      : `All ${room.levelCount} trails crossed. One excellent team.`;
   } else if (me?.atDoor) {
     ui.overlayTitle.textContent = "Door unlocked!";
     ui.overlayCopy.textContent = "Waiting for the rest of the crew.";
@@ -461,6 +674,7 @@ function renderRoom(room) {
 
 function openInventory() {
   state.inventoryOpen = true;
+  clearGameplayInput();
   state.inventorySignature = null;
   ui.inventoryOverlay.hidden = false;
   renderInventory(true);
@@ -496,29 +710,34 @@ function renderInventory(force = false) {
 
   for (const item of me.inventory.items) {
     const row = document.createElement("li");
-    row.className = "inventory-item";
+    row.className = `inventory-item rarity-${item.rarity ?? "common"}`;
+    row.dataset.role = item.role ?? "";
     const info = document.createElement("span");
     info.className = "inventory-item-info";
     const name = document.createElement("strong");
     name.textContent = item.name;
     const detail = document.createElement("span");
-    detail.textContent = item.type === "weapon" ? `WEAPON · ${item.damage} DAMAGE` : `ARMOR · ${item.armor} DEFENSE`;
+    const itemDetail = item.type === "weapon" ? `WEAPON · ${item.damage} DAMAGE`
+      : item.type === "armor" ? `ARMOR · ${item.armor} DEFENSE`
+        : "UPGRADE · DOUBLE JUMP";
+    detail.textContent = `${itemDetail} · ${(item.rarity ?? "common").toUpperCase()}${item.role ? ` · ${item.role.toUpperCase()}` : ""}`;
     info.append(name, detail);
     const equipped = document.createElement("span");
     equipped.className = "inventory-item-state";
-    equipped.textContent = item.equipped ? "EQUIPPED" : "STORED";
+    equipped.textContent = item.type === "ability" ? "UNLOCKED" : item.equipped ? "EQUIPPED" : "STORED";
     const equip = document.createElement("button");
     equip.className = "inventory-action";
     equip.type = "button";
     equip.dataset.equipItem = item.id;
-    equip.textContent = item.type === "armor" && item.equipped ? "UNEQUIP" : item.equipped ? "ACTIVE" : "EQUIP";
-    equip.disabled = item.type === "weapon" && item.equipped;
+    equip.textContent = item.type === "ability" ? "PASSIVE"
+      : item.type === "armor" && item.equipped ? "UNEQUIP" : item.equipped ? "ACTIVE" : "EQUIP";
+    equip.disabled = item.type === "ability" || (item.type === "weapon" && item.equipped);
     row.append(info, equipped, equip);
     ui.inventoryItems.append(row);
 
     const option = document.createElement("option");
     option.value = item.id;
-    option.textContent = `${item.name} · ${detail.textContent}`;
+    option.textContent = `${item.name} · ${item.rarity ?? "common"} · ${item.role ?? "general"}`;
     ui.tradeItemSelect.append(option);
   }
   if (!me.inventory.items.length) {
@@ -539,8 +758,8 @@ function renderInventory(force = false) {
     trade.className = "inventory-action";
     trade.type = "button";
     trade.dataset.tradePlayer = player.id;
-    trade.textContent = player.tradeId ? "TRADING" : "TRADE";
-    trade.disabled = Boolean(player.tradeId || me.tradeId);
+    trade.textContent = !player.connected ? "RECONNECTING" : player.tradeId ? "TRADING" : "TRADE";
+    trade.disabled = Boolean(!player.connected || player.tradeId || me.tradeId);
     row.append(name, trade);
     ui.tradePlayerList.append(row);
   }
@@ -572,11 +791,18 @@ function renderInventory(force = false) {
 
 function resetRoom() {
   clearTimeout(loadingTimer);
+  clearTimeout(state.reconnectTimer);
+  state.reconnectTimer = null;
+  state.reconnectDeadline = null;
+  state.reconnectAttempt = 0;
   state.socket = null;
   state.room = null;
   state.snapshots = [];
   state.id = null;
   state.joined = false;
+  state.sessionToken = null;
+  state.sessionCode = null;
+  state.connectionMode = null;
   state.paused = false;
   clearGameplayInput();
   state.levelIndex = null;
@@ -585,6 +811,11 @@ function resetRoom() {
   state.tradeInvite = null;
   state.trade = null;
   state.tradeMessage = null;
+  state.quickEmotes.clear();
+  state.storyBeatId = null;
+  state.effects = [];
+  state.shakeUntil = 0;
+  clearSavedSession();
   state.settingsReturnScreen = "home";
   state.settingsReturnPaused = false;
   ui.overlay.hidden = true;
@@ -607,6 +838,7 @@ function beginLoading() {
 
 function leaveRoom() {
   state.leaving = true;
+  send({ type: "leave" });
   state.socket?.close();
   resetRoom();
 }
@@ -627,6 +859,13 @@ ui.join.addEventListener("click", () => {
   if (code.length !== 6) return setMessage("Enter the 6-letter room code.");
   connect({ type: "join", code });
 });
+document.querySelector(".quick-emotes").addEventListener("click", (event) => {
+  const button = event.target.closest("[data-emote]");
+  if (!button || !state.room?.started || button.disabled) return;
+  send({ type: "emote", emote: button.dataset.emote });
+  button.disabled = true;
+  setTimeout(() => { button.disabled = false; }, 1000);
+});
 ui.codeInput.addEventListener("input", () => {
   ui.codeInput.value = ui.codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
 });
@@ -637,6 +876,7 @@ ui.name.addEventListener("keydown", (event) => {
   if (event.key === "Enter") ui.create.click();
 });
 ui.start.addEventListener("click", () => send({ type: "start" }));
+ui.questMode.addEventListener("change", () => send({ type: "set-mode", mode: ui.questMode.value }));
 ui.copy.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(ui.activeCode.textContent);
@@ -932,12 +1172,83 @@ function drawPlatform(platform, theme = "meadow") {
   for (let x = platform.x + 12; x < platform.x + platform.width - 8; x += 27) {
     context.fillRect(x, platform.y + 12, 9, 3);
   }
+  if (platform.moving || platform.falling) {
+    context.fillStyle = platform.falling ? "#ef6a4b" : "#f0c66f";
+    context.fillRect(platform.x + platform.width / 2 - 7, platform.y + 2, 14, 3);
+  }
+}
+
+function drawHazards(hazards = []) {
+  for (const hazard of hazards) {
+    if (hazard.type === "spikes") {
+      context.fillStyle = "#55413d";
+      context.fillRect(hazard.x, hazard.y + 10, hazard.width, hazard.height - 10);
+      context.fillStyle = "#ded3bb";
+      for (let x = hazard.x; x < hazard.x + hazard.width; x += 12) {
+        context.beginPath();
+        context.moveTo(x, hazard.y + 11);
+        context.lineTo(x + 6, hazard.y);
+        context.lineTo(x + 12, hazard.y + 11);
+        context.fill();
+      }
+    } else {
+      context.fillStyle = hazard.type === "lava" ? "#b94f3f" : "#3e98a3";
+      context.fillRect(hazard.x, hazard.y, hazard.width, hazard.height);
+      context.fillStyle = hazard.type === "lava" ? "#f0b057" : "#9de1dc";
+      const shimmer = Math.floor(Date.now() / 180) % Math.max(1, hazard.width / 18);
+      for (let x = hazard.x + shimmer * 9; x < hazard.x + hazard.width; x += 24) {
+        context.fillRect(x, hazard.y + 3, 10, 3);
+      }
+    }
+  }
+}
+
+function drawSwitches(room) {
+  for (const puzzleSwitch of room?.switches ?? []) {
+    context.fillStyle = room.switchesSolved ? "#8fcb83" : "#35483d";
+    context.fillRect(puzzleSwitch.x - 15, puzzleSwitch.y - 9, 30, 18);
+    context.fillStyle = room.switchesSolved ? "#d9f0a8" : "#e4ad43";
+    context.fillRect(puzzleSwitch.x - 8, puzzleSwitch.y - 5, 16, 5);
+    context.fillStyle = "#fff4d8";
+    context.font = "8px 'DM Mono', monospace";
+    context.textAlign = "center";
+    context.fillText(room.switchesSolved ? "ON" : "HOLD E", puzzleSwitch.x, puzzleSwitch.y - 14);
+  }
+}
+
+function drawProjectiles(projectiles = []) {
+  for (const projectile of projectiles) {
+    context.fillStyle = projectile.type === "ember" ? "#ef6a4b" : "#f3a267";
+    context.fillRect(Math.round(projectile.x - 5), Math.round(projectile.y - 3), 10, 6);
+    context.fillStyle = projectile.type === "ember" ? "#ffd46f" : "#fff1bd";
+    context.fillRect(Math.round(projectile.x - 2), Math.round(projectile.y - 2), 4, 4);
+  }
+}
+
+function drawBossAttacks(attacks = []) {
+  for (const attack of attacks) {
+    const warning = attack.warning > 0;
+    context.fillStyle = warning ? "#e4ad4380" : "#507b4f";
+    context.fillRect(Math.round(attack.x), Math.round(attack.y), attack.width, attack.height);
+    if (warning) {
+      context.fillStyle = "#fff1bd";
+      context.font = "bold 11px 'DM Mono', monospace";
+      context.textAlign = "center";
+      context.fillText("!", attack.x + attack.width / 2, attack.y - 4);
+    } else {
+      context.fillStyle = "#a9cf72";
+      for (let x = attack.x + 5; x < attack.x + attack.width - 3; x += 10) {
+        context.fillRect(Math.round(x), Math.round(attack.y - 6), 3, 10);
+      }
+    }
+  }
 }
 
 function drawChest(chest) {
   if (!chest) return;
   const x = Math.round(chest.x - 16);
   const y = Math.round(chest.y - 27);
+  const rarityColor = chest.rarity === "epic" ? "#ab74cb" : chest.rarity === "rare" ? "#68a6c4" : "#edc76c";
   context.fillStyle = "#594532";
   context.fillRect(x - 2, y + 9, 36, 27);
   context.fillStyle = "#a7673f";
@@ -945,7 +1256,7 @@ function drawChest(chest) {
   context.fillStyle = "#cf9951";
   context.fillRect(x + 3, y + 14, 26, 4);
   context.fillRect(x + 4, y + 28, 24, 4);
-  context.fillStyle = "#edc76c";
+  context.fillStyle = rarityColor;
   context.fillRect(x + 14, y + 18, 5, 8);
   if (chest.opened) {
     context.fillStyle = "#624837";
@@ -969,7 +1280,8 @@ function drawLoot(loot) {
   const x = Math.round(loot.x);
   const y = Math.round(loot.y);
   const shimmer = Math.floor(Date.now() / 160) % 2 === 0;
-  context.fillStyle = shimmer ? "#ffe99a" : "#e4ad43";
+  const rarityColor = loot.rarity === "epic" ? "#ab74cb" : loot.rarity === "rare" ? "#68a6c4" : "#e4ad43";
+  context.fillStyle = shimmer ? "#fff2c2" : rarityColor;
   context.fillRect(x - 13, y - 14, 26, 3);
   context.fillRect(x - 18, y - 9, 3, 7);
   context.fillRect(x + 15, y - 9, 3, 7);
@@ -995,7 +1307,7 @@ function drawLoot(loot) {
 
 function drawDoor(room) {
   const doorX = room?.doorX ?? 885;
-  const unlocked = room?.keyCollected || room?.completed;
+  const unlocked = room?.keyCollected && room?.switchesSolved || room?.completed;
   context.fillStyle = "#385d4e";
   context.fillRect(doorX + 1, 424, 45, 76);
   context.fillStyle = unlocked ? "#edbd5b" : "#766f5c";
@@ -1014,22 +1326,25 @@ function drawDoor(room) {
 
 function drawKey(room) {
   if (!room?.keyAvailable) return;
-  const x = Math.round(room.keyX);
-  const y = Math.round(room.keyY);
-  context.fillStyle = "#7e5834";
-  context.fillRect(x - 2, y + 11, 24, 3);
-  context.fillStyle = "#f4c754";
-  context.fillRect(x, y, 14, 14);
-  context.fillStyle = "#ffe69a";
-  context.fillRect(x + 3, y + 3, 8, 8);
-  context.fillStyle = "#ae7938";
-  context.fillRect(x + 5, y + 5, 4, 4);
-  context.fillStyle = "#f4c754";
-  context.fillRect(x + 11, y + 5, 23, 5);
-  context.fillRect(x + 26, y + 9, 5, 6);
-  context.fillRect(x + 33, y + 9, 5, 6);
-  context.fillStyle = "#fff2c2";
-  context.fillRect(x + 17, y + 2, 4, 3);
+  const keys = room.keys?.length ? room.keys.filter((key) => !key.collected) : [{ x: room.keyX, y: room.keyY }];
+  for (const key of keys) {
+    const x = Math.round(key.x);
+    const y = Math.round(key.y);
+    context.fillStyle = "#7e5834";
+    context.fillRect(x - 2, y + 11, 24, 3);
+    context.fillStyle = "#f4c754";
+    context.fillRect(x, y, 14, 14);
+    context.fillStyle = "#ffe69a";
+    context.fillRect(x + 3, y + 3, 8, 8);
+    context.fillStyle = "#ae7938";
+    context.fillRect(x + 5, y + 5, 4, 4);
+    context.fillStyle = "#f4c754";
+    context.fillRect(x + 11, y + 5, 23, 5);
+    context.fillRect(x + 26, y + 9, 5, 6);
+    context.fillRect(x + 33, y + 9, 5, 6);
+    context.fillStyle = "#fff2c2";
+    context.fillRect(x + 17, y + 2, 4, 3);
+  }
 }
 
 function drawHeart(heart) {
@@ -1069,7 +1384,12 @@ function drawMonster(enemy) {
   context.fillRect(-15, -20, 30, 16);
   context.fillRect(-11, -4, 7, 4);
   context.fillRect(4, -4, 7, 4);
-  context.fillStyle = "#a76b91";
+  context.fillStyle = enemy.bossPattern === "charge" ? "#b88653"
+    : enemy.bossPattern === "roots" ? "#6d9364"
+      : enemy.bossPattern === "ember-volley" ? "#c95b43"
+        : enemy.type === "ranged" ? "#5d96ab"
+          : enemy.type === "splitter" ? "#c27b5a"
+            : enemy.type === "shielded" ? "#7787a7" : "#a76b91";
   context.fillRect(-11, -22, 22, 16);
   context.fillRect(-7, -27, 14, 5);
   context.fillStyle = "#fff1d2";
@@ -1091,6 +1411,20 @@ function drawMonster(enemy) {
     context.fillRect(-22, -18 + flap * 4, 6, 3);
     context.fillRect(16, -18 + flap * 4, 6, 3);
   }
+  if (enemy.type === "shielded") {
+    context.fillStyle = "#d9d3bb";
+    context.fillRect(enemy.direction > 0 ? 11 : -19, -21, 8, 24);
+    context.fillStyle = "#8b806d";
+    context.fillRect(enemy.direction > 0 ? 14 : -17, -18, 3, 18);
+  } else if (enemy.type === "ranged") {
+    context.fillStyle = "#f0c66f";
+    context.fillRect(enemy.direction > 0 ? 11 : -15, -16, 5, 15);
+    context.fillRect(enemy.direction > 0 ? 13 : -18, -19, 3, 5);
+  } else if (enemy.type === "splitter") {
+    context.fillStyle = "#f2db8a";
+    context.fillRect(-9, -24, 4, 4);
+    context.fillRect(5, -24, 4, 4);
+  }
   context.restore();
   const barWidth = enemy.boss ? 62 : 34;
   const barX = x - barWidth / 2;
@@ -1104,6 +1438,13 @@ function drawMonster(enemy) {
     context.font = "8px 'DM Mono', monospace";
     context.textAlign = "center";
     context.fillText("BOSS", x, barY - 5);
+    const warningLabel = enemy.bossAction === "charge-windup" ? "CHARGE!"
+      : enemy.bossAction === "roots-windup" ? "ROOTS!"
+        : enemy.bossAction === "ember-windup" ? "VOLLEY!" : "";
+    if (warningLabel) {
+      context.fillStyle = "#f0cd79";
+      context.fillText(warningLabel, x, barY - 15);
+    }
   }
 }
 
@@ -1191,6 +1532,12 @@ function drawPlayer(player, index, inventory) {
     context.font = "9px 'DM Mono', monospace";
     context.textAlign = "center";
     context.fillText("DOWN", x + 14, y + 18);
+    if (player.reviveProgress > 0) {
+      context.fillStyle = "#24382e";
+      context.fillRect(x - 2, y + 24, 32, 4);
+      context.fillStyle = "#9bc982";
+      context.fillRect(x - 1, y + 25, 30 * Math.min(1, player.reviveProgress / 3), 2);
+    }
     return;
   }
   if (player.invulnerable > 0 && Math.floor(Date.now() / 90) % 2 === 0) return;
@@ -1213,6 +1560,17 @@ function drawPlayer(player, index, inventory) {
   context.font = "11px 'DM Mono', monospace";
   context.textAlign = "center";
   context.fillText(player.name, x + 14, y - 8);
+  const emote = state.quickEmotes.get(player.id);
+  if (emote && emote.expiresAt > Date.now()) {
+    context.font = "10px 'DM Mono', monospace";
+    const bubbleWidth = context.measureText(emote.text).width + 12;
+    context.fillStyle = "#fff5dc";
+    context.fillRect(x + 14 - bubbleWidth / 2, y - 36, bubbleWidth, 17);
+    context.fillStyle = "#25372f";
+    context.fillText(emote.text, x + 14, y - 24);
+  } else if (emote) {
+    state.quickEmotes.delete(player.id);
+  }
   if (player.atDoor) {
     context.fillStyle = "#f3c45d";
     context.fillRect(x + 6, y - 19, 14, 7);
@@ -1260,7 +1618,11 @@ function updateGameCamera(room = state.room, cameraX = getCameraX(room)) {
   canvas.style.transform = "";
 }
 
-window.addEventListener("resize", updateGameCamera);
+window.addEventListener("resize", () => updateGameCamera());
+window.addEventListener("orientationchange", () => {
+  clearGameplayInput();
+  updateGameCamera();
+});
 
 function applyResolution() {
   canvas.width = state.preferences.resolution;
@@ -1300,34 +1662,66 @@ function getRenderRoom() {
   return snapshots[snapshots.length - 1].room;
 }
 
-function drawScene() {
+function advanceEffects(delta) {
+  for (const effect of state.effects) {
+    effect.life -= delta;
+    effect.x += effect.vx * delta;
+    effect.y += effect.vy * delta;
+    effect.vy += 260 * delta;
+  }
+  state.effects = state.effects.filter((effect) => effect.life > 0);
+}
+
+function drawEffects() {
+  for (const effect of state.effects) {
+    context.globalAlpha = Math.max(0, effect.life / effect.maxLife);
+    context.fillStyle = effect.color;
+    context.fillRect(Math.round(effect.x), Math.round(effect.y), effect.size, effect.size);
+  }
+  context.globalAlpha = 1;
+}
+
+function drawScene(timestamp = performance.now()) {
+  const delta = state.lastFrameTime === null ? 0 : Math.min((timestamp - state.lastFrameTime) / 1000, 0.05);
+  state.lastFrameTime = timestamp;
+  advanceEffects(delta);
   const room = getRenderRoom();
   const cameraX = getCameraX(room);
   updateGameCamera(room, cameraX);
   context.setTransform(canvas.width / logicalWidth, 0, 0, canvas.height / logicalHeight, 0, 0);
   context.imageSmoothingEnabled = false;
   drawBackground(room?.theme);
+  const shakeRemaining = Math.max(0, state.shakeUntil - timestamp);
+  const shakeScale = state.shakeUntil > timestamp ? shakeRemaining / Math.max(1, state.shakeUntil - (timestamp - 16)) : 0;
+  const shakeX = (Math.random() * 2 - 1) * state.shakeMagnitude * shakeScale;
+  const shakeY = (Math.random() * 2 - 1) * state.shakeMagnitude * shakeScale;
   context.save();
-  context.translate(-cameraX, 0);
+  context.translate(-cameraX + shakeX, shakeY);
   for (const platform of room?.platforms ?? [
     { x: 168, y: 420, width: 132, height: 18 },
     { x: 356, y: 346, width: 140, height: 18 },
     { x: 548, y: 420, width: 152, height: 18 },
     { x: 744, y: 334, width: 130, height: 18 },
   ]) drawPlatform(platform, room?.theme);
+  drawHazards(room?.hazards);
+  drawBossAttacks(room?.bossAttacks);
+  drawSwitches(room);
   drawDoor(room);
   for (const chest of room?.chests ?? []) drawChest(chest);
   drawKey(room);
   for (const heart of room?.hearts ?? []) drawHeart(heart);
   drawLoot(room?.bossLoot);
+  drawProjectiles(room?.projectiles);
   for (const enemy of room?.enemies ?? []) drawMonster(enemy);
   if (room?.players.length) {
     room.players.forEach((player, index) => drawPlayer(player, index, player.inventory));
   } else {
     drawPlayer({ x: 65, y: 464, color: "#ef6a4b", name: "YOU", vx: 0, id: null }, 0);
   }
+  drawEffects();
   context.restore();
   context.textAlign = "left";
+  if (shakeRemaining <= 0) state.shakeMagnitude = 0;
   requestAnimationFrame(drawScene);
 }
 
@@ -1340,3 +1734,6 @@ initializeSettings();
 showScreen("home");
 setConnection("Not connected");
 drawScene();
+if (state.sessionToken && state.sessionCode) {
+  connect({ type: "resume", token: state.sessionToken, code: state.sessionCode });
+}

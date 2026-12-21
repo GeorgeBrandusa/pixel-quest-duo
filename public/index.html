@@ -2,7 +2,7 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <meta name="theme-color" content="#f3efdf" />
     <title>Pixel Quest Duo</title>
     <link rel="stylesheet" href="/styles.css" />
@@ -129,6 +129,18 @@
               <strong id="lobby-difficulty">SOLO · EASY</strong>
               <span id="lobby-difficulty-detail">1 chest · 3 monsters</span>
             </div>
+            <div class="difficulty-readout quest-mode-readout">
+              <span class="field-label">QUEST MODE</span>
+              <strong id="lobby-mode-name">STORY CAMPAIGN</strong>
+              <span id="lobby-mode-description">Three chapters · a shared adventure</span>
+              <div id="quest-mode-control">
+                <label class="field-label quest-mode-label" for="quest-mode">CHOOSE MODE</label>
+                <select id="quest-mode" class="settings-select quest-mode-select">
+                  <option value="story">Story campaign · 3 chapters</option>
+                  <option value="endless">Endless run · 50 levels</option>
+                </select>
+              </div>
+            </div>
           </div>
 
           <div class="lobby-content">
@@ -152,7 +164,8 @@
           <span class="loading-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
           <p class="eyebrow"><span id="loading-level-index">WORLD 01 / 50</span><span>·</span><span id="loading-level-name">THE CLOVER RIDGE</span></p>
           <h2 id="loading-title">Opening the trail</h2>
-          <p>Gathering your crew at the ridge.</p>
+          <p id="loading-copy">Gathering your crew at the ridge.</p>
+          <span class="loading-boss" id="loading-boss" hidden></span>
           <div class="loading-track"><span></span></div>
           <span class="loading-code">ROOM <b id="loading-room-code">------</b></span>
         </div>
@@ -166,6 +179,23 @@
         </header>
         <main class="game-stage">
           <div class="game-frame" id="game-frame">
+            <div class="quick-emotes" aria-label="Quick messages">
+              <button type="button" data-emote="here" aria-label="Send here message">HERE!</button>
+              <button type="button" data-emote="help" aria-label="Send help message">HELP!</button>
+              <button type="button" data-emote="thumbs-up" aria-label="Send thumbs-up">👍</button>
+              <span class="emote-feedback" id="emote-feedback" role="status" aria-live="polite"></span>
+            </div>
+            <div class="story-dialogue" id="story-dialogue" role="status" aria-live="polite" hidden>
+              <span class="story-speaker" id="story-speaker"></span>
+              <p id="story-line"></p>
+            </div>
+            <div class="objective-radar" aria-label="Level map and objective direction">
+              <span class="radar-track" aria-hidden="true">
+                <i class="radar-player" id="radar-player"></i>
+                <i class="radar-target" id="radar-target"></i>
+              </span>
+              <span id="radar-copy">KEY →</span>
+            </div>
             <div class="interact-prompt" id="interact-prompt" hidden><span class="keycap">E</span><span id="interact-label">OPEN CHEST</span></div>
             <div class="inventory-overlay" id="inventory-overlay" hidden>
               <section class="inventory-panel" role="dialog" aria-modal="true" aria-labelledby="inventory-title">
@@ -212,7 +242,7 @@
           </div>
         </main>
         <footer class="game-controls">
-          <div class="control-hint"><span class="keycap" data-control-label="left">A</span><span class="keycap" data-control-label="right">D</span><span>MOVE</span><span class="hint-divider"></span><span class="keycap wide" data-control-label="jump">SPACE</span><span>JUMP</span><span class="hint-divider"></span><span>MOUSE 1</span><span>ATTACK</span><span class="hint-divider"></span><span class="keycap" data-control-label="inventory">I</span><span>BAG</span></div>
+          <div class="control-hint"><span class="keycap" data-control-label="left">A</span><span class="keycap" data-control-label="right">D</span><span>MOVE</span><span class="hint-divider"></span><span class="keycap wide" data-control-label="jump">SPACE</span><span>JUMP</span><span class="hint-divider"></span><span>MOUSE 1</span><span>ATTACK</span><span class="hint-divider"></span><span class="keycap" data-control-label="interact">E</span><span>INTERACT / REVIVE</span><span class="hint-divider"></span><span class="keycap" data-control-label="inventory">I</span><span>BAG</span></div>
           <span class="exit-hint"><span class="exit-glyph" aria-hidden="true">↗</span> REACH THE DOOR</span>
           <div class="mobile-controls" aria-label="Touch controls">
             <button class="touch-control" id="touch-left" type="button" aria-label="Move left">←</button>
