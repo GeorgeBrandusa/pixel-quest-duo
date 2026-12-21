@@ -20,11 +20,19 @@ export function hasSimultaneousSwitchPress(players, switches, range = 42) {
 }
 
 export function isCoopPuzzleLevel(levelIndex, playerCount, mode) {
-  return playerCount > 1 && (mode === "story" ? levelIndex === 1 : levelIndex % 5 === 4);
+  return playerCount > 1 && (mode === "story" ? [1, 11, 17].includes(levelIndex) : levelIndex % 5 === 4);
+}
+
+export function isCheckpointLevel(levelIndex, mode) {
+  if (!Number.isInteger(levelIndex) || levelIndex < 0) return false;
+  if (mode === "story") return levelIndex > 0 && levelIndex % 2 === 1;
+  return mode === "endless" && levelIndex >= 8 && (levelIndex - 8) % 10 === 0;
 }
 
 export function storyBossPattern(levelIndex) {
-  return ["charge", "roots", "ember-volley"][levelIndex] ?? null;
+  const patterns = ["charge", "roots", "ember-volley"];
+  if (!Number.isInteger(levelIndex) || levelIndex < 0) return null;
+  return patterns[levelIndex % patterns.length];
 }
 
 export function blocksFrontalAttack(enemy, playerFacing) {

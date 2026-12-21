@@ -1,3 +1,5 @@
+import { applyStateDelta } from "/state-delta.js";
+
 const canvas = document.querySelector("#game-canvas");
 const context = canvas.getContext("2d");
 const logicalWidth = 960;
@@ -57,6 +59,7 @@ const ui = {
     game: document.querySelector("#game-frame"),
   },
   name: document.querySelector("#player-name"),
+  difficulty: document.querySelector("#run-difficulty"),
   codeInput: document.querySelector("#room-code"),
   message: document.querySelector("#form-message"),
   create: document.querySelector("#create-room"),
@@ -89,6 +92,7 @@ const ui = {
   loadingTitle: document.querySelector("#loading-title"),
   loadingCopy: document.querySelector("#loading-copy"),
   loadingBoss: document.querySelector("#loading-boss"),
+  cinematicSkip: document.querySelector("#skip-cinematic"),
   gear: document.querySelector("#gear-summary"),
   health: document.querySelector("#game-health"),
   healthFill: document.querySelector("#health-fill"),
@@ -162,6 +166,7 @@ const state = {
   socket: null,
   id: null,
   room: null,
+  syncRequested: false,
   snapshots: [],
   sessionToken: savedSession?.token ?? null,
   sessionCode: savedSession?.code ?? null,
@@ -180,6 +185,7 @@ const state = {
   levelIndex: null,
   inventoryOpen: false,
   inventorySignature: null,
+  lobbyPlayersSignature: null,
   tradeInvite: null,
   trade: null,
   tradeMessage: null,
@@ -190,15 +196,29 @@ const state = {
   audioContext: null,
   quickEmotes: new Map(),
   storyBeatId: null,
+  endingCinematicKey: null,
   effects: [],
   shakeUntil: 0,
   shakeMagnitude: 0,
   lastFrameTime: null,
+  animationFrameId: null,
+  renderRoom: null,
+  interpolatedPlayers: { actors: new Map(), items: [] },
+  interpolatedEnemies: { actors: new Map(), items: [] },
 };
 
 let loadingTimer = null;
 let mouseAttackReleaseTimer = null;
 let emoteCooldownTimer = null;
+let copyFeedbackTimer = null;
+const quickEmoteTimers = new Map();
+const backgroundCache = new Map();
+const emptyActorMap = new Map();
+
+function setText(element, value) {
+  const text = String(value);
+  if (element.textContent !== text) element.textContent = text;
+}
 
 function showScreen(name) {
   state.screen = name;
@@ -344,18 +364,18 @@ function triggerImpact(x, y, kind) {
   state.shakeUntil = Math.max(state.shakeUntil, performance.now() + settings.duration);
 }
 
-function detectRoomImpacts(previous, current) {
+function detectRoomImpacts(previousSnapshot, current) {
   for (const player of current.players) {
-    const oldPlayer = previous.players.find((entry) => entry.id === player.id);
+    const oldPlayer = previousSnapshot.playersById.get(player.id);
     if (oldPlayer && player.health < oldPlayer.health) triggerImpact(player.x + 14, player.y + 18, "hit");
   }
   for (const chest of current.chests) {
-    const oldChest = previous.chests.find((entry) => entry.x === chest.x && entry.y === chest.y);
+    const oldChest = previousSnapshot.chestsByPosition.get(`${chest.x}:${chest.y}`);
     if (chest.opened && oldChest && !oldChest.opened) triggerImpact(chest.x, chest.y - 12, "chest");
   }
   for (const enemy of current.enemies) {
     if (!enemy.boss || enemy.health > 0) continue;
-    const oldEnemy = previous.enemies.find((entry) => entry.id === enemy.id);
+    const oldEnemy = previousSnapshot.enemiesById.get(enemy.id);
     if (oldEnemy?.health > 0) triggerImpact(enemy.x, enemy.y + 16, "boss");
   }
 }
@@ -423,6 +443,7 @@ function connect(payload) {
       state.id = message.id;
       state.sessionToken = message.sessionToken;
       state.sessionCode = message.code;
+      state.syncRequested = false;
       state.connectionMode = null;
       state.reconnectAttempt = 0;
       state.reconnectDeadline = null;
@@ -440,20 +461,43 @@ function connect(payload) {
       setMessage("");
     } else if (message.type === "emote") {
       state.quickEmotes.set(message.playerId, { text: message.text, expiresAt: Date.now() + 2600 });
-    } else if (message.type === "state") {
-      const previousSnapshot = state.snapshots.at(-1);
-      if (previousSnapshot && previousSnapshot.room.levelIndex === message.levelIndex) {
-        detectRoomImpacts(previousSnapshot.room, message);
-        const previousPlayer = previousSnapshot.room.players.find((player) => player.id === state.id);
-        const currentPlayer = message.players.find((player) => player.id === state.id);
-        if (previousPlayer && currentPlayer && currentPlayer.health < previousPlayer.health) playSound("hit");
-        if (message.lootNotice && message.lootNotice !== previousSnapshot.room.lootNotice) playSound("pickup");
+    } else if (message.type === "state" || message.type === "state-delta") {
+      const roomMessage = message.type === "state"
+        ? message
+        : applyStateDelta(state.room, message);
+      if (!roomMessage) {
+        if (!state.syncRequested && socket.readyState === WebSocket.OPEN) {
+          state.syncRequested = true;
+          socket.send(JSON.stringify({ type: "state-sync" }));
+        }
+        return;
       }
-      if (!previousSnapshot || previousSnapshot.room.levelIndex !== message.levelIndex) state.snapshots = [];
-      state.snapshots.push({ time: performance.now(), room: message });
+      if (message.type === "state") state.syncRequested = false;
+      const previousSnapshot = state.snapshots.at(-1);
+      if (previousSnapshot && previousSnapshot.room.levelIndex === roomMessage.levelIndex) {
+        detectRoomImpacts(previousSnapshot, roomMessage);
+        const previousPlayer = previousSnapshot.room.players.find((player) => player.id === state.id);
+        const currentPlayer = roomMessage.players.find((player) => player.id === state.id);
+        if (previousPlayer && currentPlayer && currentPlayer.health < previousPlayer.health) playSound("hit");
+        if (roomMessage.lootNotice && roomMessage.lootNotice !== previousSnapshot.room.lootNotice) playSound("pickup");
+      }
+      if (!previousSnapshot || previousSnapshot.room.levelIndex !== roomMessage.levelIndex) {
+        state.snapshots = [];
+        state.interpolatedPlayers.actors.clear();
+        state.interpolatedPlayers.items.length = 0;
+        state.interpolatedEnemies.actors.clear();
+        state.interpolatedEnemies.items.length = 0;
+      }
+      state.snapshots.push({
+        time: performance.now(),
+        room: roomMessage,
+        playersById: new Map(roomMessage.players.map((player) => [player.id, player])),
+        enemiesById: new Map(roomMessage.enemies.map((enemy) => [enemy.id, enemy])),
+        chestsByPosition: new Map(roomMessage.chests.map((chest) => [`${chest.x}:${chest.y}`, chest])),
+      });
       if (state.snapshots.length > 6) state.snapshots.shift();
-      state.room = message;
-      renderRoom(message);
+      state.room = roomMessage;
+      renderRoom(roomMessage);
       if (state.inventoryOpen) renderInventory();
     } else if (message.type === "trade-invite") {
       state.tradeInvite = message;
@@ -520,33 +564,36 @@ function connect(payload) {
 function renderRoom(room) {
   const levelChanged = state.levelIndex !== null && state.levelIndex !== room.levelIndex;
   state.levelIndex = room.levelIndex;
-  ui.activeCode.textContent = room.code;
-  ui.count.textContent = `${room.players.length} / 4`;
-  ui.gameCode.textContent = room.code;
-  ui.gameCount.textContent = `${room.players.length} / 4 PLAYERS`;
-  ui.gameDifficulty.textContent = room.difficulty.name;
-  const partyNames = ["SOLO", "PAIR", "TRIO", "SQUAD"];
-  ui.lobbyDifficulty.textContent = `${partyNames[room.difficulty.playerCount - 1]} · ${room.difficulty.name}`;
-  ui.lobbyDifficultyDetail.textContent = `${room.chests.length} chest${room.chests.length === 1 ? "" : "s"} · ${room.enemyCount} monster${room.enemyCount === 1 ? "" : "s"}`;
+  if (!["lobby", "game", "loading"].includes(state.screen)) return;
+  setText(ui.activeCode, room.code);
+  setText(ui.count, `${room.players.length} / 4`);
+  setText(ui.gameCode, room.code);
+  setText(ui.gameCount, `${room.players.length} / 4 PLAYERS`);
+  setText(ui.gameDifficulty, room.difficulty.name);
+  const playerLabel = room.players.length === 1 ? "player" : "players";
+  setText(ui.lobbyDifficulty, room.difficulty.name);
+  setText(ui.lobbyDifficultyDetail, `${room.players.length} ${playerLabel} · ${room.chests.length} chest${room.chests.length === 1 ? "" : "s"} · ${room.enemyCount} monster${room.enemyCount === 1 ? "" : "s"}`);
   const isStoryMode = room.mode === "story";
-  ui.lobbyModeName.textContent = isStoryMode ? "STORY CAMPAIGN" : "ENDLESS RUN";
-  ui.lobbyModeDescription.textContent = isStoryMode
-    ? "Three chapters · a shared adventure"
-    : `${room.levelCount} levels · survive as long as you can`;
+  setText(ui.lobbyModeName, isStoryMode ? "STORY CAMPAIGN" : "ENDLESS RUN");
+  setText(ui.lobbyModeDescription, isStoryMode
+    ? `${room.levelCount} chapters · a shared adventure`
+    : `${room.levelCount} levels · survive as long as you can`);
   ui.questMode.value = room.mode;
-  ui.loadingCode.textContent = room.code;
-  ui.levelIndex.textContent = room.chapter
+  setText(ui.loadingCode, room.code);
+  setText(ui.levelIndex, room.chapter
     ? `CH ${String(room.chapter.number).padStart(2, "0")} / ${room.chapter.count}`
-    : `LVL ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
-  ui.levelName.textContent = room.levelName;
-  ui.loadingLevelIndex.textContent = room.chapter
-    ? `CHAPTER ${room.chapter.number} / ${room.chapter.count}`
-    : `WORLD ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`;
-  ui.loadingLevelName.textContent = room.levelName;
-  ui.loadingTitle.textContent = room.chapter?.title ?? "Opening the trail";
-  ui.loadingCopy.textContent = room.chapter?.intro ?? "Gathering your crew at the ridge.";
-  ui.loadingBoss.hidden = !room.chapter;
-  ui.loadingBoss.textContent = room.chapter ? `GUARDIAN · ${room.chapter.bossName.toUpperCase()}` : "";
+    : `LVL ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`);
+  setText(ui.levelName, room.levelName);
+  if (!(room.completed && isStoryMode)) {
+    setText(ui.loadingLevelIndex, room.chapter
+      ? `CHAPTER ${room.chapter.number} / ${room.chapter.count}`
+      : `WORLD ${String(room.levelIndex + 1).padStart(2, "0")} / ${room.levelCount}`);
+    setText(ui.loadingLevelName, room.levelName);
+    setText(ui.loadingTitle, room.chapter?.title ?? "Opening the trail");
+    setText(ui.loadingCopy, room.chapter?.intro ?? "Gathering your crew at the ridge.");
+    ui.loadingBoss.hidden = !room.chapter;
+    setText(ui.loadingBoss, room.chapter ? `GUARDIAN · ${room.chapter.bossName.toUpperCase()}` : "");
+  }
   if (room.storyBeat) {
     if (state.storyBeatId !== room.storyBeat.id) {
       state.storyBeatId = room.storyBeat.id;
@@ -562,26 +609,35 @@ function renderRoom(room) {
     ui.storyDialogue.hidden = true;
     ui.storyDialogue.classList.remove("is-visible");
   }
-  ui.players.replaceChildren();
-  for (const player of room.players) {
-    const row = document.createElement("li");
-    row.className = "player-row";
-    const swatch = document.createElement("span");
-    swatch.className = "player-swatch";
-    swatch.style.backgroundColor = player.color;
-    const name = document.createElement("span");
-    name.textContent = player.name + (player.atDoor ? "  ✓" : !player.connected ? "  · RECONNECTING" : "");
-    const role = document.createElement("span");
-    role.className = "player-role";
-    role.textContent = player.id === room.hostId ? "HOST" : "PLAYER";
-    row.append(swatch, name, role);
-    ui.players.append(row);
-  }
-  if (room.players.length < 4) {
-    const waiting = document.createElement("li");
-    waiting.className = "player-waiting";
-    waiting.textContent = "Waiting for adventurers…";
-    ui.players.append(waiting);
+  if (state.screen === "lobby") {
+    const lobbyPlayersSignature = `${room.players.map((player) => [
+      player.id, player.name, player.color, player.atDoor, player.connected,
+    ].join(":")).join("|")}|${room.hostId}`;
+    if (lobbyPlayersSignature !== state.lobbyPlayersSignature) {
+      state.lobbyPlayersSignature = lobbyPlayersSignature;
+      const playerRows = document.createDocumentFragment();
+      for (const player of room.players) {
+        const row = document.createElement("li");
+        row.className = "player-row";
+        const swatch = document.createElement("span");
+        swatch.className = "player-swatch";
+        swatch.style.backgroundColor = player.color;
+        const name = document.createElement("span");
+        name.textContent = player.name + (player.atDoor ? "  ✓" : !player.connected ? "  · RECONNECTING" : "");
+        const role = document.createElement("span");
+        role.className = "player-role";
+        role.textContent = player.id === room.hostId ? "HOST" : "PLAYER";
+        row.append(swatch, name, role);
+        playerRows.append(row);
+      }
+      if (room.players.length < 4) {
+        const waiting = document.createElement("li");
+        waiting.className = "player-waiting";
+        waiting.textContent = "Waiting for adventurers…";
+        playerRows.append(waiting);
+      }
+      ui.players.replaceChildren(playerRows);
+    }
   }
 
   const isHost = state.id === room.hostId;
@@ -598,70 +654,80 @@ function renderRoom(room) {
   const nextKey = room.keys?.find((key) => !key.collected);
   const radarTargetX = room.keyCollected ? room.doorX : nextKey?.x ?? room.keyX;
   const radarArrow = radarTargetX > radarPlayerX + 18 ? "→" : radarTargetX < radarPlayerX - 18 ? "←" : "•";
-  ui.radarPlayer.style.left = `${Math.max(0, Math.min(100, radarPlayerX / room.worldWidth * 100))}%`;
-  ui.radarTarget.style.left = `${Math.max(0, Math.min(100, radarTargetX / room.worldWidth * 100))}%`;
-  ui.radarCopy.textContent = `${room.keyCollected ? "DOOR" : "KEY"} ${radarArrow}`;
-  const aliveEnemies = room.enemies.filter((enemy) => enemy.health > 0).length;
+  const radarPlayerPosition = `${Math.max(0, Math.min(100, radarPlayerX / room.worldWidth * 100))}%`;
+  const radarTargetPosition = `${Math.max(0, Math.min(100, radarTargetX / room.worldWidth * 100))}%`;
+  if (ui.radarPlayer.style.left !== radarPlayerPosition) ui.radarPlayer.style.left = radarPlayerPosition;
+  if (ui.radarTarget.style.left !== radarTargetPosition) ui.radarTarget.style.left = radarTargetPosition;
+  setText(ui.radarCopy, `${room.keyCollected ? "DOOR" : "KEY"} ${radarArrow}`);
+  const aliveEnemies = room.enemies.reduce((count, enemy) => count + Number(enemy.health > 0), 0);
+  const remainingKeys = room.keys?.reduce((count, key) => count + Number(!key.collected), 0) ?? 0;
   const health = Math.max(0, Math.min(3, me?.health ?? 3));
   const filledHearts = Math.ceil(health);
-  ui.health.textContent = `${"♥ ".repeat(filledHearts).trim()}${health < 3 ? `  ${"♡ ".repeat(3 - filledHearts).trim()}` : ""}`;
+  setText(ui.health, `${"♥ ".repeat(filledHearts).trim()}${health < 3 ? `  ${"♡ ".repeat(3 - filledHearts).trim()}` : ""}`);
   ui.health.setAttribute("aria-label", `${health.toFixed(1)} of 3 health`);
   ui.healthFill.style.width = `${health / 3 * 100}%`;
   ui.healthFill.parentElement.setAttribute("aria-valuenow", health.toFixed(1));
-  ui.lives.textContent = `LIVES ${me?.lives ?? 3} · CP ${String(room.checkpointLevel).padStart(2, "0")} · NEXT ${String(room.nextCheckpointLevel).padStart(2, "0")}`;
+  const nextCheckpoint = room.nextCheckpointLevel === null
+    ? "END"
+    : String(room.nextCheckpointLevel).padStart(2, "0");
+  setText(ui.lives, `LIVES ${me?.lives ?? 3} · CP ${String(room.checkpointLevel).padStart(2, "0")} · NEXT ${nextCheckpoint}`);
   const items = me?.inventory?.items ?? [];
   const weapon = items.find((item) => item.type === "weapon" && item.equipped);
   const armorParts = items.filter((item) => item.type === "armor" && item.equipped).map((item) => item.name);
   const armorLabel = armorParts.length ? armorParts.join(" · ").toUpperCase() : "NO ARMOR";
   const mobilityUpgrade = items.some((item) => item.type === "ability" && item.ability === "double-jump");
-  ui.gear.textContent = `${(weapon?.name ?? "NO WEAPON").toUpperCase()} · DMG ${weapon?.damage ?? 0} · ${armorLabel}${mobilityUpgrade ? " · DOUBLE JUMP" : ""}`;
+  setText(ui.gear, `${(weapon?.name ?? "NO WEAPON").toUpperCase()} · DMG ${weapon?.damage ?? 0} · ${armorLabel}${mobilityUpgrade ? " · DOUBLE JUMP" : ""}`);
   const isNear = (object) => Boolean(me && object
     && Math.abs(me.x + 14 - object.x) < 70
     && Math.abs(me.y + 18 - object.y) < 60);
   const nearbyDowned = room.players.find((player) => player.id !== state.id && player.lives <= 0 && isNear(player));
   const nearbySwitch = !room.switchesSolved && (room.switches ?? []).find(isNear);
   if (me?.lives === 0) {
-    ui.objective.textContent = `DOWN · REVIVE ${Math.floor((me.reviveProgress ?? 0) / 3 * 100)}%`;
+    setText(ui.objective, `DOWN · REVIVE ${Math.floor((me.reviveProgress ?? 0) / 3 * 100)}%`);
   } else if (nearbyDowned) {
-    ui.objective.textContent = `Hold E to revive ${nearbyDowned.name} · ${Math.floor((nearbyDowned.reviveProgress ?? 0) / 3 * 100)}%`;
+    setText(ui.objective, `Hold E to revive ${nearbyDowned.name} · ${Math.floor((nearbyDowned.reviveProgress ?? 0) / 3 * 100)}%`);
   } else if (nearbySwitch) {
-    ui.objective.textContent = "Two players: hold E on both switches at once.";
+    setText(ui.objective, "Two players: hold E on both switches at once.");
   } else if (!room.switchesSolved && room.switches?.length) {
-    ui.objective.textContent = "Find a teammate and activate both switches together.";
-  } else if (room.keys?.filter((key) => !key.collected).length > 1 && room.keyAvailable) {
-    ui.objective.textContent = `Find both keys · ${room.keys.filter((key) => !key.collected).length} remain`;
+    setText(ui.objective, "Find a teammate and activate both switches together.");
+  } else if (remainingKeys > 1 && room.keyAvailable) {
+    setText(ui.objective, `Find both keys · ${remainingKeys} remain`);
   } else if (room.lootNotice) {
-    ui.objective.textContent = room.lootNotice.startsWith("CHECKPOINT")
+    setText(ui.objective, room.lootNotice.startsWith("CHECKPOINT")
       || room.lootNotice.startsWith("Back to checkpoint")
       ? room.lootNotice
-      : `Found ${room.lootNotice}!`;
+      : `Found ${room.lootNotice}!`);
   } else if (room.completed) {
-    ui.objective.textContent = "The whole crew made it through!";
+    setText(ui.objective, "The whole crew made it through!");
   } else if (room.keyCollected) {
-    ui.objective.textContent = "Key found. Gather the living crew at the door.";
+    setText(ui.objective, "Key found. Gather the living crew at the door.");
   } else if (room.bossLoot) {
-    ui.objective.textContent = "Boss loot dropped. Claim it to reveal the key.";
+    setText(ui.objective, "Boss loot dropped. Claim it to reveal the key.");
   } else if (room.keyAvailable) {
-    ui.objective.textContent = "The key is revealed. Find it, then reach the door.";
+    setText(ui.objective, "The key is revealed. Find it, then reach the door.");
   } else if (room.chapter && aliveEnemies > 0) {
-    ui.objective.textContent = `${room.chapter.objective} · ${aliveEnemies} left`;
+    setText(ui.objective, `${room.chapter.objective} · ${aliveEnemies} left`);
   } else {
-    ui.objective.textContent = `Defeat the monsters to find the key · ${aliveEnemies} left`;
+    setText(ui.objective, `Defeat the monsters to find the key · ${aliveEnemies} left`);
   }
   const nearbyChest = room.chests.find((chest) => !chest.opened && isNear(chest));
   const nearbyBossLoot = !nearbyChest && isNear(room.bossLoot);
   ui.interactPrompt.hidden = !room.started || (!nearbyChest && !nearbyBossLoot && !nearbyDowned && !nearbySwitch);
-  ui.interactLabel.textContent = nearbyDowned ? `REVIVE ${nearbyDowned.name} · HOLD 3S`
+  setText(ui.interactLabel, nearbyDowned ? `REVIVE ${nearbyDowned.name} · HOLD 3S`
     : nearbySwitch ? "HOLD WITH A TEAMMATE"
-      : nearbyChest ? "OPEN CHEST" : "CLAIM BOSS LOOT";
+      : nearbyChest ? "OPEN CHEST" : "CLAIM BOSS LOOT");
   ui.overlay.hidden = !room.started || (!room.completed && !me?.atDoor);
   ui.finishHome.hidden = !room.completed;
   ui.pause.disabled = !room.started || room.completed;
   if (room.completed) {
-    ui.overlayTitle.textContent = isStoryMode ? "The Clover Ward shines again!" : "The crew made it!";
+    ui.overlayTitle.textContent = isStoryMode ? "The far trail is open!" : "The crew made it!";
     ui.overlayCopy.textContent = isStoryMode
-      ? "With the three seals reunited, the trail beyond is yours to discover."
+      ? room.campaignEnding ?? "The Unbound Crown is gone, and the Clover Ward shines freely once more."
       : `All ${room.levelCount} trails crossed. One excellent team.`;
+    if (isStoryMode) {
+      const endingKey = `${room.code}:${room.levelIndex}`;
+      if (state.endingCinematicKey !== endingKey) beginEndingCinematic(room);
+    }
   } else if (me?.atDoor) {
     ui.overlayTitle.textContent = "Door unlocked!";
     ui.overlayCopy.textContent = "Waiting for the rest of the crew.";
@@ -792,11 +858,25 @@ function renderInventory(force = false) {
 function resetRoom() {
   clearTimeout(loadingTimer);
   clearTimeout(state.reconnectTimer);
+  clearTimeout(mouseAttackReleaseTimer);
+  clearTimeout(emoteCooldownTimer);
+  clearTimeout(copyFeedbackTimer);
+  for (const [button, timer] of quickEmoteTimers) {
+    clearTimeout(timer);
+    button.disabled = false;
+  }
+  quickEmoteTimers.clear();
+  mouseAttackReleaseTimer = null;
+  emoteCooldownTimer = null;
+  copyFeedbackTimer = null;
+  ui.emoteFeedback.textContent = "";
+  ui.copy.textContent = "COPY";
   state.reconnectTimer = null;
   state.reconnectDeadline = null;
   state.reconnectAttempt = 0;
   state.socket = null;
   state.room = null;
+  state.syncRequested = false;
   state.snapshots = [];
   state.id = null;
   state.joined = false;
@@ -806,6 +886,7 @@ function resetRoom() {
   state.paused = false;
   clearGameplayInput();
   state.levelIndex = null;
+  state.lobbyPlayersSignature = null;
   state.inventoryOpen = false;
   state.inventorySignature = null;
   state.tradeInvite = null;
@@ -813,6 +894,7 @@ function resetRoom() {
   state.tradeMessage = null;
   state.quickEmotes.clear();
   state.storyBeatId = null;
+  state.endingCinematicKey = null;
   state.effects = [];
   state.shakeUntil = 0;
   clearSavedSession();
@@ -821,6 +903,8 @@ function resetRoom() {
   ui.overlay.hidden = true;
   ui.pauseOverlay.hidden = true;
   ui.inventoryOverlay.hidden = true;
+  ui.screens.loading.classList.remove("ending-cinematic");
+  ui.cinematicSkip.hidden = true;
   ui.create.disabled = false;
   ui.join.disabled = false;
   showScreen("home");
@@ -830,10 +914,47 @@ function resetRoom() {
 function beginLoading() {
   clearTimeout(loadingTimer);
   ui.pauseOverlay.hidden = true;
+  ui.screens.loading.classList.remove("ending-cinematic");
+  const isStoryCinematic = state.room?.mode === "story" && Boolean(state.room.chapter);
+  ui.screens.loading.classList.toggle("story-cinematic", isStoryCinematic);
+  ui.cinematicSkip.hidden = !isStoryCinematic;
   showScreen("loading");
+  const cinematicDuration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 1500 : 4200;
   loadingTimer = setTimeout(() => {
+    loadingTimer = null;
     if (state.room?.started && state.screen === "loading") showScreen("game");
-  }, 1450);
+  }, isStoryCinematic ? cinematicDuration : 1450);
+}
+
+function beginEndingCinematic(room) {
+  state.endingCinematicKey = `${room.code}:${room.levelIndex}`;
+  clearTimeout(loadingTimer);
+  setText(ui.loadingLevelIndex, "EPILOGUE");
+  setText(ui.loadingLevelName, "THE CLOVER WARD");
+  setText(ui.loadingTitle, "A Promise Shared");
+  setText(ui.loadingCopy, room.campaignEnding ?? "The Unbound Crown is gone, and the Clover Ward shines freely once more.");
+  ui.loadingBoss.hidden = true;
+  ui.screens.loading.classList.add("story-cinematic", "ending-cinematic");
+  ui.cinematicSkip.hidden = false;
+  showScreen("loading");
+  const duration = window.matchMedia("(prefers-reduced-motion: reduce)").matches ? 5000 : 12000;
+  loadingTimer = setTimeout(() => {
+    loadingTimer = null;
+    if (state.room?.completed && state.screen === "loading") {
+      ui.cinematicSkip.hidden = true;
+      ui.screens.loading.classList.remove("ending-cinematic");
+      showScreen("game");
+    }
+  }, duration);
+}
+
+function skipCinematic() {
+  if (!state.room?.started || state.screen !== "loading") return;
+  clearTimeout(loadingTimer);
+  loadingTimer = null;
+  ui.cinematicSkip.hidden = true;
+  ui.screens.loading.classList.remove("ending-cinematic");
+  showScreen("game");
 }
 
 function leaveRoom() {
@@ -853,7 +974,7 @@ function togglePause(paused = !state.paused) {
   ui.pauseOverlay.hidden = !paused;
 }
 
-ui.create.addEventListener("click", () => connect({ type: "create" }));
+ui.create.addEventListener("click", () => connect({ type: "create", difficulty: ui.difficulty.value }));
 ui.join.addEventListener("click", () => {
   const code = ui.codeInput.value.trim().toUpperCase();
   if (code.length !== 6) return setMessage("Enter the 6-letter room code.");
@@ -864,7 +985,11 @@ document.querySelector(".quick-emotes").addEventListener("click", (event) => {
   if (!button || !state.room?.started || button.disabled) return;
   send({ type: "emote", emote: button.dataset.emote });
   button.disabled = true;
-  setTimeout(() => { button.disabled = false; }, 1000);
+  const timer = setTimeout(() => {
+    button.disabled = false;
+    quickEmoteTimers.delete(button);
+  }, 1000);
+  quickEmoteTimers.set(button, timer);
 });
 ui.codeInput.addEventListener("input", () => {
   ui.codeInput.value = ui.codeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
@@ -876,12 +1001,17 @@ ui.name.addEventListener("keydown", (event) => {
   if (event.key === "Enter") ui.create.click();
 });
 ui.start.addEventListener("click", () => send({ type: "start" }));
+ui.cinematicSkip.addEventListener("click", skipCinematic);
 ui.questMode.addEventListener("change", () => send({ type: "set-mode", mode: ui.questMode.value }));
 ui.copy.addEventListener("click", async () => {
   try {
     await navigator.clipboard.writeText(ui.activeCode.textContent);
     ui.copy.textContent = "COPIED";
-    setTimeout(() => { ui.copy.textContent = "COPY"; }, 1200);
+    clearTimeout(copyFeedbackTimer);
+    copyFeedbackTimer = setTimeout(() => {
+      copyFeedbackTimer = null;
+      ui.copy.textContent = "COPY";
+    }, 1200);
   } catch {
     setMessage(`Room code: ${ui.activeCode.textContent}`);
   }
@@ -1081,7 +1211,13 @@ function drawBackground(theme = "meadow") {
     coast: { sky: "#a7d2ce", sun: "#f2c56b", cloud: "#e7e0c3", far: "#72b0a5", near: "#57958f", ground: "#417b79", grass: "#d9b879", detail: "#2e6567" },
     ruins: { sky: "#e9c79d", sun: "#f1b85c", cloud: "#cba77d", far: "#b89978", near: "#8e8067", ground: "#716451", grass: "#a18c65", detail: "#554c40" },
   };
-  const colors = palettes[theme] ?? palettes.meadow;
+  const themeKey = palettes[theme] ? theme : "meadow";
+  if (backgroundCache.has(themeKey)) return backgroundCache.get(themeKey);
+  const background = document.createElement("canvas");
+  background.width = logicalWidth;
+  background.height = logicalHeight;
+  const context = background.getContext("2d");
+  const colors = palettes[themeKey];
   context.fillStyle = colors.sky;
   context.fillRect(0, 0, 960, 540);
   context.fillStyle = colors.sky;
@@ -1148,6 +1284,8 @@ function drawBackground(theme = "meadow") {
     context.fillRect(150, 496, 68, 4);
     context.fillRect(654, 496, 74, 4);
   }
+  backgroundCache.set(themeKey, background);
+  return background;
 }
 
 function drawPlatform(platform, theme = "meadow") {
@@ -1623,6 +1761,10 @@ window.addEventListener("orientationchange", () => {
   clearGameplayInput();
   updateGameCamera();
 });
+document.addEventListener("visibilitychange", () => {
+  state.lastFrameTime = null;
+  scheduleDrawScene();
+});
 
 function applyResolution() {
   canvas.width = state.preferences.resolution;
@@ -1630,36 +1772,99 @@ function applyResolution() {
   updateGameCamera();
 }
 
-function interpolateActors(older, newer, amount) {
-  const previous = new Map(older.map((actor) => [actor.id, actor]));
-  return newer.map((actor) => {
-    const from = previous.get(actor.id);
-    if (!from) return actor;
-    return {
-      ...actor,
-      x: from.x + (actor.x - from.x) * amount,
-      y: from.y + (actor.y - from.y) * amount,
-    };
-  });
+function interpolateActors(newer, previousById, amount, cache) {
+  cache.items.length = 0;
+  for (const actor of newer) {
+    let rendered = cache.actors.get(actor.id);
+    if (!rendered) {
+      rendered = {};
+      cache.actors.set(actor.id, rendered);
+    }
+    Object.assign(rendered, actor);
+    const previous = previousById.get(actor.id);
+    if (previous) {
+      rendered.x = previous.x + (actor.x - previous.x) * amount;
+      rendered.y = previous.y + (actor.y - previous.y) * amount;
+    }
+    cache.items.push(rendered);
+  }
+  return cache.items;
 }
 
 function getRenderRoom() {
   const snapshots = state.snapshots;
-  if (snapshots.length < 2) return state.room;
-  const renderTime = performance.now() - 70;
-  if (renderTime <= snapshots[0].time) return snapshots[0].room;
-  for (let index = 0; index < snapshots.length - 1; index += 1) {
-    const older = snapshots[index];
-    const newer = snapshots[index + 1];
-    if (renderTime > newer.time) continue;
-    const amount = Math.max(0, Math.min(1, (renderTime - older.time) / (newer.time - older.time)));
-    return {
-      ...newer.room,
-      players: interpolateActors(older.room.players, newer.room.players, amount),
-      enemies: interpolateActors(older.room.enemies, newer.room.enemies, amount),
-    };
+  if (!state.room) return null;
+  let older = null;
+  let newer = snapshots[snapshots.length - 1] ?? null;
+  let amount = 1;
+  if (snapshots.length > 1) {
+    const renderTime = performance.now() - 70;
+    if (renderTime <= snapshots[0].time) {
+      newer = snapshots[0];
+    } else {
+      for (let index = 0; index < snapshots.length - 1; index += 1) {
+        const candidateOlder = snapshots[index];
+        const candidateNewer = snapshots[index + 1];
+        if (renderTime > candidateNewer.time) continue;
+        older = candidateOlder;
+        newer = candidateNewer;
+        amount = Math.max(0, Math.min(1, (renderTime - older.time) / (newer.time - older.time)));
+        break;
+      }
+    }
   }
-  return snapshots[snapshots.length - 1].room;
+  const room = newer?.room ?? state.room;
+  const playersById = newer?.playersById ?? emptyActorMap;
+  const enemiesById = newer?.enemiesById ?? emptyActorMap;
+  const rendered = state.renderRoom ?? (state.renderRoom = {});
+  Object.assign(rendered, room);
+  rendered.players = interpolateActors(
+    room.players,
+    older?.playersById ?? emptyActorMap,
+    amount,
+    state.interpolatedPlayers,
+  );
+  rendered.enemies = interpolateActors(
+    room.enemies,
+    older?.enemiesById ?? emptyActorMap,
+    amount,
+    state.interpolatedEnemies,
+  );
+
+  const latest = snapshots[snapshots.length - 1];
+  const authoritativePlayer = latest?.playersById.get(state.id) ?? playersById.get(state.id);
+  const localPlayer = state.interpolatedPlayers.actors.get(state.id);
+  if (authoritativePlayer && localPlayer && latest) {
+    Object.assign(localPlayer, authoritativePlayer);
+    const elapsed = Math.max(0, Math.min(0.05, (performance.now() - latest.time) / 1000));
+    const direction = Number(state.keys.right || state.touch.right) - Number(state.keys.left || state.touch.left);
+    const acceleration = direction ? 1050 : 1450;
+    const velocity = direction
+      ? Math.max(-270, Math.min(270, authoritativePlayer.vx + direction * acceleration * elapsed))
+      : Math.sign(authoritativePlayer.vx) * Math.max(0, Math.abs(authoritativePlayer.vx) - acceleration * elapsed);
+    localPlayer.x = Math.max(0, Math.min(newer.room.worldWidth - 28, authoritativePlayer.x + velocity * elapsed));
+    localPlayer.vx = velocity;
+
+    let verticalVelocity = authoritativePlayer.vy;
+    if ((state.keys.jump || state.touch.jump) && authoritativePlayer.grounded) verticalVelocity = -560;
+    verticalVelocity = Math.min(700, verticalVelocity + 1350 * elapsed);
+    let predictedY = authoritativePlayer.y + verticalVelocity * elapsed;
+    if (verticalVelocity >= 0) {
+      const previousBottom = authoritativePlayer.y + 36;
+      for (const platform of room.platforms) {
+        const overlaps = localPlayer.x + 28 > platform.x && localPlayer.x < platform.x + platform.width;
+        const crossedTop = previousBottom <= platform.y && predictedY + 36 >= platform.y;
+        if (overlaps && crossedTop && (platform.fallingTimer === null || platform.fallingTimer < 0.24)) {
+          predictedY = platform.y - 36;
+          verticalVelocity = 0;
+          break;
+        }
+      }
+    }
+    localPlayer.y = predictedY;
+    localPlayer.vy = verticalVelocity;
+  }
+  return rendered;
 }
 
 function advanceEffects(delta) {
@@ -1681,6 +1886,14 @@ function drawEffects() {
   context.globalAlpha = 1;
 }
 
+function scheduleDrawScene() {
+  if (state.animationFrameId !== null || document.visibilityState !== "visible") return;
+  state.animationFrameId = requestAnimationFrame((timestamp) => {
+    state.animationFrameId = null;
+    drawScene(timestamp);
+  });
+}
+
 function drawScene(timestamp = performance.now()) {
   const delta = state.lastFrameTime === null ? 0 : Math.min((timestamp - state.lastFrameTime) / 1000, 0.05);
   state.lastFrameTime = timestamp;
@@ -1690,7 +1903,7 @@ function drawScene(timestamp = performance.now()) {
   updateGameCamera(room, cameraX);
   context.setTransform(canvas.width / logicalWidth, 0, 0, canvas.height / logicalHeight, 0, 0);
   context.imageSmoothingEnabled = false;
-  drawBackground(room?.theme);
+  context.drawImage(drawBackground(room?.theme), 0, 0, logicalWidth, logicalHeight);
   const shakeRemaining = Math.max(0, state.shakeUntil - timestamp);
   const shakeScale = state.shakeUntil > timestamp ? shakeRemaining / Math.max(1, state.shakeUntil - (timestamp - 16)) : 0;
   const shakeX = (Math.random() * 2 - 1) * state.shakeMagnitude * shakeScale;
@@ -1722,7 +1935,7 @@ function drawScene(timestamp = performance.now()) {
   context.restore();
   context.textAlign = "left";
   if (shakeRemaining <= 0) state.shakeMagnitude = 0;
-  requestAnimationFrame(drawScene);
+  scheduleDrawScene();
 }
 
 function initializeSettings() {

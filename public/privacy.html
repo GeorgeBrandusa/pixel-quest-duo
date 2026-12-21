@@ -1,0 +1,87 @@
+<!doctype html>
+<html lang="ro">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="theme-color" content="#f3efdf" />
+    <meta name="description" content="Politica de confidențialitate și informare privind cookie-urile pentru Pixel Quest Duo." />
+    <title>Confidențialitate și cookie-uri · Pixel Quest Duo</title>
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body class="policy-page">
+    <header class="app-header">
+      <a class="brand" href="/" aria-label="Pixel Quest Duo - pagina principală">
+        <span class="brand-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
+        <span>PIXEL QUEST <b>DUO</b></span>
+      </a>
+      <a class="legal-nav" href="/">ÎNAPOI LA JOC</a>
+    </header>
+
+    <main class="policy-content">
+      <p class="eyebrow"><span class="eyebrow-line"></span> INFORMAȚII LEGALE</p>
+      <h1>Confidențialitate<br /><em>și cookie-uri.</em></h1>
+      <p class="policy-updated">Ultima actualizare: 21 decembrie 2026</p>
+
+      <aside class="policy-notice">
+        <strong>De completat înainte de publicare</strong>
+        <p>Completează identitatea și datele de contact ale operatorului și verifică furnizorii efectivi de găzduire și stocare înainte de publicare. Acest text este un punct de pornire informativ, nu consultanță juridică și nu garantează conformitatea sau evitarea sancțiunilor.</p>
+      </aside>
+
+      <section>
+        <h2>1. Cine răspunde de date</h2>
+        <p>Jocul nu solicită numele real, adresa de e-mail, numărul de telefon sau crearea unui cont. Totuși, prelucrează pseudonimul ales în joc și date tehnice de sesiune și de partidă, așa cum este explicat mai jos. Operatorul datelor este <strong>[COMPLETEAZĂ: numele legal al persoanei sau firmei care operează jocul]</strong>, cu adresa la <strong>[COMPLETEAZĂ: adresa poștală]</strong>. Pentru întrebări sau cereri, scrie la <strong>[COMPLETEAZĂ: adresă de e-mail de contact]</strong>.</p>
+      </section>
+
+      <section>
+        <h2>2. Ce date folosim și de ce</h2>
+        <ul>
+          <li><strong>Numele ales în joc</strong> (un pseudonim, nu este necesar numele real), codul camerei și datele necesare desfășurării partidei, precum poziția, progresul și inventarul jucătorului. Le folosim pentru a crea/gestiona camerele, a permite jocul multiplayer și reconectarea. Numele și activitatea din cameră sunt vizibile celorlalți participanți la acea cameră.</li>
+          <li><strong>Un identificator aleatoriu de sesiune</strong> este folosit pentru reconectarea temporară la cameră. Nu există conturi de utilizator și jocul nu solicită e-mail, număr de telefon sau nume real.</li>
+          <li><strong>Setările jocului</strong> (taste, rezoluție și volum) sunt păstrate în stocarea locală a browserului, ca să rămână disponibile la următoarea vizită. Aceste setări nu sunt trimise serverului.</li>
+          <li><strong>Date tehnice de conectare</strong> pot fi prelucrate de furnizorul de găzduire pentru livrarea site-ului, securitate și depanare, conform configurației și jurnalelor furnizorului. Operatorul trebuie să completeze aici furnizorul și perioada reală de păstrare.</li>
+        </ul>
+        <p>Datele necesare funcționării partidei sunt prelucrate pentru furnizarea funcției de joc solicitate. Pentru stocarea în browser folosim doar funcții tehnice ale jocului; dacă adăugăm tehnologii neesențiale, cum ar fi analiză sau publicitate, le vom dezactiva până la obținerea consimțământului cerut de lege.</p>
+      </section>
+
+      <section>
+        <h2>3. Cookie-uri și stocare în browser</h2>
+        <p><strong>În versiunea actuală, Pixel Quest Duo nu setează cookie-uri</strong> și nu folosește instrumente de analiză, publicitate sau urmărire. În schimb, jocul folosește:</p>
+        <ul>
+          <li><code>localStorage</code> pentru setările jocului, păstrate până când utilizatorul le șterge din browser;</li>
+          <li><code>sessionStorage</code> pentru tokenul și codul necesare reconectării la o cameră și pentru a reține, până la închiderea filei, că mesajul informativ a fost închis.</li>
+        </ul>
+        <p>Aceste mecanisme nu sunt cookie-uri, dar stochează informații pe dispozitiv. Pe site apare un mesaj informativ despre această stocare; acesta nu este un formular de consimțământ, deoarece versiunea actuală nu folosește cookie-uri sau tehnologii de urmărire. Dacă funcționalitatea se schimbă și sunt adăugate cookie-uri sau alte tehnologii neesențiale, vom actualiza informarea și vom cere consimțământul înainte de activarea lor, atunci când legea impune acest lucru.</p>
+      </section>
+
+      <section>
+        <h2>4. Cu cine partajăm datele</h2>
+        <p>Datele de joc sunt transmise serverului printr-o conexiune WebSocket și sunt partajate cu ceilalți jucători din aceeași cameră. În funcție de configurarea serverului:</p>
+        <ul>
+          <li>furnizorul de găzduire poate prelucra date tehnice de conectare; <strong>[COMPLETEAZĂ: furnizorul și linkul către politica lui de confidențialitate]</strong>;</li>
+          <li>dacă este configurat Redis (<code>REDIS_URL</code>), starea temporară a camerelor, inclusiv numele și datele sesiunii jucătorilor, poate fi salvată acolo pentru reconectare; <strong>[COMPLETEAZĂ: furnizorul/locația Redis sau confirmă că este găzduit de tine]</strong>;</li>
+          <li>fonturile sunt încărcate de la Google Fonts, ceea ce poate transmite către Google date tehnice precum adresa IP și informații despre browser;</li>
+          <li>butonul PayPal deschide un site terț numai când utilizatorul îl accesează. PayPal aplică propria politică de confidențialitate și propriile tehnologii.</li>
+        </ul>
+        <p>Nu vindem date personale și jocul nu include în prezent servicii de analiză sau publicitate. Verifică și completează furnizorii efectivi și eventualele transferuri internaționale de date înainte de lansare.</p>
+      </section>
+
+      <section>
+        <h2>5. Cât timp păstrăm datele</h2>
+        <p>Camerele active sunt păstrate cât timp sunt folosite. După deconectare, reconectarea este permisă pentru cel mult 45 de secunde. Când ultimul jucător părăsește camera sau expiră sesiunea, camera este eliminată. Dacă Redis este activat, starea camerei are un termen tehnic de expirare de 15 minute, reînnoit cât timp camera este activă; camerele închise sunt șterse mai devreme. Setările din <code>localStorage</code> rămân până când utilizatorul le șterge, iar valorile din <code>sessionStorage</code> sunt limitate la sesiunea filei. Furnizorii externi pot avea propriile perioade de păstrare, care trebuie verificate în configurația lor.</p>
+      </section>
+
+      <section>
+        <h2>6. Drepturile tale</h2>
+        <p>În condițiile și limitele GDPR, poți solicita accesul la datele personale, rectificarea, ștergerea, restricționarea prelucrării sau poți obiecta la prelucrare. Dacă prelucrarea se bazează pe consimțământ, îl poți retrage. Trimite cererea la adresa de contact indicată mai sus. Poți depune o plângere la autoritatea de supraveghere din România, ANSPDCP (<a href="https://www.dataprotection.ro/" rel="noopener noreferrer">dataprotection.ro</a>).</p>
+        <p>Jocul nu are conturi; pentru a elimina setările locale poți șterge datele site-ului din browser. Pentru datele unei camere, include în cerere codul camerei și informații suficiente pentru identificare; nu trimite tokenul de reconectare.</p>
+      </section>
+
+      <section>
+        <h2>7. Securitate și actualizări</h2>
+        <p>Folosim conexiuni securizate HTTPS/WSS atunci când site-ul este configurat și accesat prin HTTPS. Nu transmite informații sensibile în numele ales sau în joc. Vom actualiza această pagină dacă se schimbă datele ori funcțiile folosite; versiunea curentă este indicată la începutul paginii.</p>
+      </section>
+
+      <p class="policy-back"><a href="/">← Înapoi la Pixel Quest Duo</a></p>
+    </main>
+  </body>
+</html>

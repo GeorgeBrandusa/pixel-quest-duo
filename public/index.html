@@ -15,6 +15,7 @@
         <span>PIXEL QUEST <b>DUO</b></span>
       </a>
       <button class="settings-nav" id="open-settings" type="button">SETTINGS</button>
+      <a class="legal-nav" href="/privacy">CONFIDENȚIALITATE</a>
       <div class="connection-status" id="connection-status">
         <span class="status-light"></span>
         <span id="connection-label">Not connected</span>
@@ -32,6 +33,14 @@
             <div class="home-actions">
               <label class="field-label" for="player-name">YOUR NAME</label>
               <input id="player-name" class="text-input" maxlength="16" autocomplete="nickname" value="Adventurer" />
+              <label class="field-label home-difficulty-label" for="run-difficulty">DIFFICULTY</label>
+              <select id="run-difficulty" class="settings-select home-difficulty-select">
+                <option value="EASY">Easy</option>
+                <option value="NORMAL" selected>Normal</option>
+                <option value="HARD">Hard</option>
+                <option value="EXPERT">Expert</option>
+              </select>
+              <p class="difficulty-help">Your choice applies when you create a room. Joining uses the host's difficulty.</p>
               <button class="primary-button" id="create-room" type="button">
                 <span>Create a room</span><span class="button-arrow" aria-hidden="true">↗</span>
               </button>
@@ -126,18 +135,18 @@
             </div>
             <div class="difficulty-readout">
               <span class="field-label">RUN DIFFICULTY</span>
-              <strong id="lobby-difficulty">SOLO · EASY</strong>
-              <span id="lobby-difficulty-detail">1 chest · 3 monsters</span>
+              <strong id="lobby-difficulty">NORMAL</strong>
+              <span id="lobby-difficulty-detail">1 player · 1 chest · 3 monsters</span>
             </div>
             <div class="difficulty-readout quest-mode-readout">
               <span class="field-label">QUEST MODE</span>
               <strong id="lobby-mode-name">STORY CAMPAIGN</strong>
-              <span id="lobby-mode-description">Three chapters · a shared adventure</span>
+              <span id="lobby-mode-description">20 chapters · a shared adventure</span>
               <div id="quest-mode-control">
                 <label class="field-label quest-mode-label" for="quest-mode">CHOOSE MODE</label>
                 <select id="quest-mode" class="settings-select quest-mode-select">
-                  <option value="story">Story campaign · 3 chapters</option>
-                  <option value="endless">Endless run · 50 levels</option>
+                  <option value="story">Story campaign · 20 chapters</option>
+                  <option value="endless">Endless run · 100 levels</option>
                 </select>
               </div>
             </div>
@@ -153,6 +162,9 @@
               <span>Start the quest</span><span class="button-arrow" aria-hidden="true">↗</span>
             </button>
             <p class="host-note" id="host-note">Share your code to invite up to 3 friends.</p>
+            <a class="coffee-button" href="https://www.paypal.com/paypalme/GeorgeBrandusa" target="_blank" rel="noopener noreferrer">
+              <span aria-hidden="true">☕</span> Buy me a coffee
+            </a>
           </div>
         </div>
       </section>
@@ -162,10 +174,11 @@
         <div class="loading-scrim"></div>
         <div class="loading-content">
           <span class="loading-mark" aria-hidden="true"><i></i><i></i><i></i><i></i></span>
-          <p class="eyebrow"><span id="loading-level-index">WORLD 01 / 50</span><span>·</span><span id="loading-level-name">THE CLOVER RIDGE</span></p>
+          <p class="eyebrow"><span id="loading-level-index">WORLD 01 / 100</span><span>·</span><span id="loading-level-name">THE CLOVER RIDGE</span></p>
           <h2 id="loading-title">Opening the trail</h2>
           <p id="loading-copy">Gathering your crew at the ridge.</p>
           <span class="loading-boss" id="loading-boss" hidden></span>
+          <button class="cinematic-skip" id="skip-cinematic" type="button" hidden>SKIP SCENE <span aria-hidden="true">→</span></button>
           <div class="loading-track"><span></span></div>
           <span class="loading-code">ROOM <b id="loading-room-code">------</b></span>
         </div>
@@ -173,7 +186,7 @@
 
       <section class="screen game-screen" id="screen-game" aria-label="Pixel Quest game" hidden>
         <header class="game-hud">
-          <div class="game-world-name"><span class="level-index" id="game-level-index">LVL 01 / 50</span><span id="game-level-name">THE CLOVER RIDGE</span></div>
+          <div class="game-world-name"><span class="level-index" id="game-level-index">LVL 01 / 100</span><span id="game-level-name">THE CLOVER RIDGE</span></div>
           <div class="game-objective"><span class="objective-icon" aria-hidden="true">✧</span><div class="objective-copy"><span id="objective-label">Defeat the monsters to find the key</span><span class="gear-summary" id="gear-summary">TRAIL KNIFE · DMG 1 · NO ARMOR</span></div></div>
           <div class="game-hud-right"><span class="game-difficulty" id="game-difficulty">EASY</span><div class="player-vitals"><span class="game-health" id="game-health" aria-label="3 hearts">♥ ♥ ♥</span><span class="health-meter" role="progressbar" aria-label="Health" aria-valuemin="0" aria-valuemax="3" aria-valuenow="3"><span id="health-fill"></span></span><span class="game-lives" id="game-lives">LIVES 3 · CHECKPOINT 01</span></div><span class="game-crew" id="game-player-count">1 / 4 PLAYERS</span><span class="game-room-code" id="game-room-code">------</span><button class="inventory-button" id="open-inventory" type="button" aria-label="Open inventory" title="Inventory">BAG</button><button class="pause-button" id="pause-game" type="button" aria-label="Pause game" title="Pause game">Ⅱ</button></div>
         </header>
@@ -254,5 +267,15 @@
         </footer>
       </section>
     </main>
+    <dialog class="storage-notice" id="storage-notice" aria-labelledby="storage-notice-title">
+      <p class="eyebrow"><span class="eyebrow-line"></span> INFORMAȚII DESPRE STOCARE</p>
+      <h2 id="storage-notice-title">Cookie-uri? Nu folosim.</h2>
+      <p>Jocul nu setează cookie-uri și nu folosește instrumente de urmărire. Folosim stocarea locală a browserului pentru setările jocului și reconectarea la o partidă.</p>
+      <div class="storage-notice-actions">
+        <a href="/privacy">Detalii despre confidențialitate</a>
+        <button class="primary-button" id="storage-notice-dismiss" type="button">Am înțeles</button>
+      </div>
+    </dialog>
+    <script type="module" src="/storage-notice.js"></script>
   </body>
 </html>

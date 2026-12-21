@@ -5,10 +5,13 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { createClient } from "redis";
 import { WebSocketServer, WebSocket } from "ws";
+import { createStateDelta } from "./state-delta.js";
+import { createDifficulty, DEFAULT_DIFFICULTY } from "./difficulty.js";
 import {
   advanceReviveProgress,
   blocksFrontalAttack,
   hasSimultaneousSwitchPress,
+  isCheckpointLevel,
   isCoopPuzzleLevel,
   lootRarity,
   nextJumpCount,
@@ -26,12 +29,6 @@ const roomPersistenceIntervalMs = 1_000;
 const roomPersistenceTtlSeconds = 900;
 const codeChars = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 const quickEmotes = new Map([["here", "HERE!"], ["help", "HELP!"], ["thumbs-up", "👍"]]);
-const difficultyTiers = [
-  { name: "EASY", extraMonsters: 0, enemyDamageMultiplier: 0.72, bossHealthMultiplier: 0.72 },
-  { name: "NORMAL", extraMonsters: 0, enemyDamageMultiplier: 1, bossHealthMultiplier: 1 },
-  { name: "HARD", extraMonsters: 1, enemyDamageMultiplier: 1.12, bossHealthMultiplier: 1.2 },
-  { name: "EXPERT", extraMonsters: 2, enemyDamageMultiplier: 1.25, bossHealthMultiplier: 1.45 },
-];
 const handcraftedLevels = [
   {
     name: "THE CLOVER RIDGE",
@@ -128,13 +125,15 @@ const handcraftedLevels = [
   },
 ];
 
-const levelCount = 50;
+const levelCount = 100;
 const storyChapters = [
   {
     title: "The Silent Clover Ward",
     intro: "The Clover Ridge ward has gone dark. Defeat its guardian and recover the seal that opens the old trail.",
     objective: "Defeat the Cloverguard and recover the first seal",
     bossName: "The Cloverguard",
+    midpointLine: "The ridge remembers the ward's light. Its guardian is waiting beyond the old trail.",
+    bossDefeatedLine: "The Cloverguard is down! The first seal is yours—find the key.",
   },
   {
     title: "Whispers in Mossveil",
@@ -143,15 +142,207 @@ const storyChapters = [
     objective: "Defeat the Mossveil guardian and find the trail key",
     coopObjective: "Awaken both switches, then find the trail key",
     bossName: "The Mossveil Guardian",
+    switchesSolvedLine: "Both runes answer! The forest has revealed the trail key.",
+    bossDefeatedLine: "The guardian's roots are quiet. The path to Emberstone is open.",
   },
   {
-    title: "The Emberstone Seal",
-    intro: "The final seal lies deep in Emberstone. Face the guardian, claim the key, and restore the path between the three lands.",
-    objective: "Defeat the Emberstone guardian and recover the final seal",
+    title: "The Emberstone Crossing",
+    intro: "A voice stirs beneath the Emberstone caves. Face the guardian and recover the third ward seal.",
+    objective: "Defeat the Emberstone guardian and recover the third seal",
     bossName: "The Emberstone Guardian",
+    bossHalfHealthLine: "The guardian is weakening—watch for the ember volley, then strike!",
+    bossDefeatedLine: "The Emberstone seal is free. Rill says the trail continues toward Tidebreak.",
+  },
+  {
+    title: "The Whispering Canopy",
+    intro: "The fourth seal is hidden high in Mossveil. A Canopy Warden has twisted the forest's old song into a warning.",
+    soloIntro: "The fourth seal waits beneath Mossveil's canopy. Find its warden and open the trail.",
+    objective: "Defeat the Canopy Warden and recover the fourth seal",
+    bossName: "The Canopy Warden",
+    midpointLine: "The trees remember the ward-song. The guardian is using it to hide the fourth seal.",
+    bossDefeatedLine: "The canopy falls quiet. Beneath the roots, the trail descends toward Emberstone.",
+    reward: { type: "weapon", name: "Mossveil branchblade", damage: 5, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Deepforge Echoes",
+    intro: "The fifth seal lies in Emberstone's deeper tunnels. The Deepforge Sentinel knows the truth Rill has kept from the crew.",
+    soloIntro: "The fifth seal lies in Emberstone's deep tunnels. Face the sentinel and uncover Rill's secret.",
+    objective: "Defeat the Deepforge Sentinel and recover the fifth seal",
+    bossName: "The Deepforge Sentinel",
+    midpointLine: "Rill helped build these wards long ago. The silence was never meant to last.",
+    bossDefeatedLine: "The sentinel fades, leaving the fifth seal behind. The final signal points toward Tidebreak.",
+    reward: { type: "armor", name: "Deepforge aegis", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Tidebreak Promise",
+    intro: "The last seal has surfaced at Tidebreak Shore. Face its keeper, then learn why Rill began this journey.",
+    soloIntro: "The final seal shines beyond Tidebreak's waves. Face its keeper and restore the wards.",
+    objective: "Defeat the Saltwind Keeper and carry the six seals back to the Clover Ward",
+    bossName: "The Saltwind Keeper",
+    midpointLine: "Every land has answered. The keeper is testing the promise that binds the wards together.",
+    bossDefeatedLine: "The six seals shine together, but a shadow stirs beneath the ward. Rill recognizes it—and turns toward the old trail.",
+    reward: { type: "weapon", name: "Starfall edge", damage: 6, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Rootwake Trail",
+    intro: "The restored seals reveal a path beneath Mossveil. Follow the roots to find what is draining the Clover Ward's light.",
+    soloIntro: "A hidden trail winds beneath Mossveil. Follow it to the source of the fading ward-light.",
+    objective: "Defeat the Thornwake Stag and recover its root-map",
+    bossName: "The Thornwake Stag",
+    midpointLine: "These roots are carrying the ward's light away from Clover Ridge.",
+    bossHalfHealthLine: "The Stag is weakening. Keep clear of its sweeping charge!",
+    bossDefeatedLine: "The root-map points deep underground. The trail leads to an old engine in Emberstone.",
+    reward: { type: "armor", name: "Rootwake mantle", armor: 2, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Deepforge Engine",
+    intro: "An ancient engine is pulling power from every seal. Rill knows its maker—and why it was buried.",
+    soloIntro: "The Deepforge engine is still running. Stop it before it drains the six seals.",
+    objective: "Defeat the Cinderheart Engine and shut it down",
+    bossName: "The Cinderheart Engine",
+    midpointLine: "The engine is redirecting the ward-light toward the Sunfall ruins.",
+    bossHalfHealthLine: "Its core is exposed. Watch for the ember volley!",
+    bossDefeatedLine: "The engine falls quiet, but its final pulse has awakened something at Tidebreak.",
+    reward: { type: "weapon", name: "Cinderheart hammer", damage: 7, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Saltwind Reckoning",
+    intro: "The Saltwind Keeper returns with a warning: Rill's old promise sealed away more than a fading light.",
+    soloIntro: "Return to Tidebreak. The Keeper has a warning about Rill's promise and the Sunfall ruins.",
+    objective: "Defeat the returning Saltwind Keeper and learn what waits at Sunfall",
+    bossName: "The Saltwind Keeper",
+    midpointLine: "The Keeper says Rill helped bind the Hollow Crown beneath Sunfall.",
+    bossHalfHealthLine: "The Keeper is testing you once more. Hold your ground!",
+    bossDefeatedLine: "The Keeper grants passage. Only the crew can decide what becomes of the old promise.",
+    reward: { type: "armor", name: "Saltwind guard", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Sunfall Accord",
+    intro: "At Sunfall, the Hollow Crown is breaking its seal. Stand with Rill and decide the fate of the Clover Ward.",
+    soloIntro: "The Hollow Crown is breaking free beneath Sunfall. Face it and protect the Clover Ward.",
+    objective: "Defeat the Hollow Crown and renew the ward's promise",
+    bossName: "The Hollow Crown",
+    midpointLine: "The Crown is reaching for the six seals. Keep them out of its grasp!",
+    bossHalfHealthLine: "The Hollow Crown's guard is faltering. Strike before it can reclaim the seal-light!",
+    bossDefeatedLine: "The Crown's shadow lifts, but its last echo races through a gate beyond Sunfall. Rill asks the crew to follow.",
+    reward: { type: "weapon", name: "Sunfall edge", damage: 8, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Starfall Gate",
+    intro: "A gate has opened beyond the ruins. The Crown's echo is fleeing through it, searching for a new shape.",
+    soloIntro: "The Crown's echo escaped through the Starfall Gate. Follow it before it grows strong again.",
+    objective: "Defeat the Gatewarden and cross the Starfall Gate",
+    bossName: "The Gatewarden",
+    midpointLine: "The gate is drawing power from a beacon along the far trail.",
+    bossHalfHealthLine: "The Gatewarden is losing its grip. Break its guard and press on!",
+    bossDefeatedLine: "The Gatewarden yields. Beyond the arch, the trail runs through a glasswind valley.",
+    reward: { type: "armor", name: "Gateward boots", armor: 3, role: "mobility", rarity: "epic" },
+  },
+  {
+    title: "The Glasswind Expanse",
+    intro: "Sharp winds carry fragments of the Crown's voice across the valley. Find the beacon before the storm buries it.",
+    soloIntro: "A glasswind storm is hiding the beacon. Reach its source and silence the Crown's echo.",
+    objective: "Find the beacon and defeat the Glasswind Herald",
+    coopObjective: "Wake both wind-locks, then find the beacon key",
+    bossName: "The Glasswind Herald",
+    switchesSolvedLine: "Both wind-locks settle. The beacon's light points toward the Clockwork Orchard.",
+    midpointLine: "The storm repeats Rill's voice, but the words are not his.",
+    bossHalfHealthLine: "The Herald is exposed between gusts. Strike now!",
+    bossDefeatedLine: "The storm clears. The beacon's trail leads to an orchard built around a sleeping machine.",
+    reward: { type: "weapon", name: "Glasswind bow", damage: 8, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Clockwork Orchard",
+    intro: "The orchard's brass roots are turning the beacon's light into a signal. Its keeper mistakes the crew for intruders.",
+    soloIntro: "A clockwork orchard is draining the beacon. Defeat its keeper and stop the signal.",
+    objective: "Defeat the Orchard Keeper and stop the brass roots",
+    bossName: "The Orchard Keeper",
+    midpointLine: "The machine is not sending the signal—it is answering one.",
+    bossHalfHealthLine: "The Keeper's gears are slowing. Watch the floor as it winds up!",
+    bossDefeatedLine: "The orchard falls still. An old star chart points toward the Shattered Observatory.",
+    reward: { type: "armor", name: "Orchard plate", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Shattered Observatory",
+    intro: "A broken observatory maps the echo's path. Restore its lens and learn what waits at the end of the signal.",
+    soloIntro: "Restore the observatory lens and face the sentinel guarding the Crown's signal.",
+    objective: "Defeat the Starwatch Sentinel and align the great lens",
+    bossName: "The Starwatch Sentinel",
+    midpointLine: "The lens shows the echo gathering strength over the Lantern Sea.",
+    bossHalfHealthLine: "The Sentinel's aim is wavering. Keep moving through its starfall!",
+    bossDefeatedLine: "The lens locks onto the sea. A chain of lanterns marks the safe crossing.",
+    reward: { type: "weapon", name: "Starwatch edge", damage: 8, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Lantern Sea",
+    intro: "The lanterns rise and fall with the tide. Follow their light while the Crown's echo calls from below.",
+    soloIntro: "Cross the Lantern Sea by following its moving lights. Do not follow the voice below.",
+    objective: "Defeat the Drowned Keeper and reach the far shore",
+    bossName: "The Drowned Keeper",
+    midpointLine: "The voice beneath the waves is using Rill's memories to lead you astray.",
+    bossHalfHealthLine: "The Keeper is losing control of the tide. Stay clear of the surges!",
+    bossDefeatedLine: "The waters settle. The far shore holds the Moonfall Archive and Rill's missing record.",
+    reward: { type: "armor", name: "Lantern shell", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Moonfall Archive",
+    intro: "Rill's record reveals the truth: the first wardkeepers made their promise together, but Rill carried its burden alone.",
+    soloIntro: "Read Rill's missing record and learn how the first wardkeepers bound the Crown.",
+    objective: "Defeat the Archive Warden and recover the shared oath",
+    bossName: "The Archive Warden",
+    midpointLine: "The oath was never meant for one keeper. It must be renewed by everyone who protects the ward.",
+    bossHalfHealthLine: "The Archive Warden is faltering. Keep the oath safe!",
+    bossDefeatedLine: "The record is complete. Its final page marks the location of the Last Beacon.",
+    reward: { type: "weapon", name: "Moonfall quillblade", damage: 9, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Last Beacon",
+    intro: "The Last Beacon can carry the shared oath back to the Clover Ward, but the Crown's echo is closing in.",
+    soloIntro: "Reach the Last Beacon and light it before the Crown's echo catches up.",
+    objective: "Defeat the Beacon Breaker and light the Last Beacon",
+    bossName: "The Beacon Breaker",
+    midpointLine: "The beacon responds to every ward-seal at once. The echo is trying to silence them.",
+    bossHalfHealthLine: "The Breaker is nearly spent. Guard the beacon until it shines!",
+    bossDefeatedLine: "The beacon catches fire. A hidden passage opens into the Quiet Between Worlds.",
+    reward: { type: "armor", name: "Beacon mantle", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "The Quiet Between Worlds",
+    intro: "Inside the hidden passage, the echo splits into two voices. Hold the line together and keep the shared oath intact.",
+    soloIntro: "The Crown's echo is splitting apart. Find its true voice in the Quiet Between Worlds.",
+    objective: "Find the true voice and defeat the Echo Keeper",
+    coopObjective: "Hold both oath-locks together, then find the true voice",
+    bossName: "The Echo Keeper",
+    switchesSolvedLine: "Both oath-locks answer. The false voices fade, leaving the Crown's true echo.",
+    midpointLine: "The echo grows weaker whenever the crew stands together.",
+    bossHalfHealthLine: "The true voice is exposed. Do not let the echo divide you!",
+    bossDefeatedLine: "The false voices vanish. The Crown's true echo retreats to the place where it began.",
+    reward: { type: "weapon", name: "Quietus blade", damage: 9, role: "damage", rarity: "epic" },
+  },
+  {
+    title: "The Crown's Echo",
+    intro: "The echo has rebuilt a hollow crown from scattered memories. Rill faces the past while the crew breaks its borrowed armor.",
+    soloIntro: "The Crown's echo has rebuilt itself. Break its borrowed armor and reach Sunfall once more.",
+    objective: "Defeat the Hollow Echo and break its borrowed crown",
+    bossName: "The Hollow Echo",
+    midpointLine: "The crown is made from old fears, not the six seals. It cannot command them.",
+    bossHalfHealthLine: "The borrowed crown is cracking. One more push!",
+    bossDefeatedLine: "The echo falls, but its heart still clings to the first seal. The final path leads back to Clover Ridge.",
+    reward: { type: "armor", name: "Echo ward", armor: 3, role: "tank", rarity: "epic" },
+  },
+  {
+    title: "A Promise Shared",
+    intro: "The echo returns to the Clover Ward for one last attempt. Renew the oath together and end the silence for good.",
+    soloIntro: "The Crown's echo has returned to Clover Ridge. Stand firm and renew the ward's promise.",
+    objective: "Defeat the Unbound Crown and renew the shared promise",
+    bossName: "The Unbound Crown",
+    midpointLine: "The seals are answering each other. The Crown is losing its hold on the ward.",
+    bossHalfHealthLine: "Its crown is breaking. Finish the fight and let the ward choose its own future!",
+    bossDefeatedLine: "The Unbound Crown dissolves. Rill shares the oath with the crew, and the Clover Ward shines freely at last.",
+    reward: { type: "weapon", name: "Fartrail edge", damage: 10, role: "damage", rarity: "epic" },
   },
 ];
-const campaignEnding = "With the three seals reunited, the Clover Ward shines again. The trail beyond is yours to discover.";
+const campaignEnding = "The Unbound Crown breaks into a thousand sparks. The six seals answer one another, sending warm light across every trail. Rill lowers the old lantern: no one will carry this promise alone again. The Clover Ward is safe; beyond the ridge, a new trail waits for the crew.";
 const generatedThemes = [
   { theme: "meadow", name: "CLOVERFIELD TRAIL" },
   { theme: "forest", name: "MOSSVEIL CANOPY" },
@@ -341,6 +532,8 @@ async function restoreRooms() {
         players: new Map(players.map((player) => [player.id, player])),
         tradeInvites: new Map(),
         trades: new Map(),
+        stateRevision: 0,
+        lastPublicState: null,
       };
       room.platforms ??= makeRoomPlatforms(room.levelIndex);
       room.projectiles ??= [];
@@ -379,11 +572,6 @@ function cleanName(value) {
     .replace(/[<>\u0000-\u001f]/g, "")
     .trim()
     .slice(0, 16) || "Player";
-}
-
-function difficultyFor(playerCount) {
-  const count = Math.max(1, Math.min(4, playerCount));
-  return { playerCount: count, chestCount: count, ...difficultyTiers[count - 1] };
 }
 
 function makeChests(levelIndex, chestCount) {
@@ -430,12 +618,27 @@ function makeHearts(levelIndex) {
   }));
 }
 
-function makeMonsters(levelIndex, difficulty) {
+function makeMonsters(levelIndex, difficulty, mode = "endless") {
   const baseSpawns = levels[levelIndex].monsters;
   let spawns = baseSpawns;
+  const chapter = mode === "story" ? storyChapters[levelIndex] : null;
+  if (chapter && levelIndex >= 3) {
+    let bossIndex = spawns.findIndex((spawn) => spawn.boss);
+    if (bossIndex < 0) bossIndex = spawns.findIndex((spawn) => spawn.x === 920);
+    if (bossIndex >= 0) {
+      spawns = spawns.map((spawn, index) => index === bossIndex
+        ? {
+          ...spawn,
+          boss: true,
+          health: 14 + (levelIndex - 3) * 3,
+          loot: chapter.reward ?? spawn.loot,
+        }
+        : spawn);
+    }
+  }
   if (difficulty.playerCount === 1) {
     let keptGroundMonster = false;
-    spawns = baseSpawns.filter((spawn) => {
+    spawns = spawns.filter((spawn) => {
       if (spawn.boss || spawn.type === "flying") return true;
       if (keptGroundMonster) return false;
       keptGroundMonster = true;
@@ -475,7 +678,7 @@ function makeMonsters(levelIndex, difficulty) {
       type: spawn.type ?? "ground",
       splitOnDeath: spawn.type === "splitter",
       boss: Boolean(spawn.boss),
-      bossPattern: spawn.boss ? storyBossPattern(levelIndex) : null,
+      bossPattern: spawn.boss && (mode === "story" || levelIndex < 3) ? storyBossPattern(levelIndex) : null,
       bossAction: "idle",
       specialTimer: 0,
       specialCooldown: spawn.boss ? 2.2 : 0,
@@ -514,14 +717,17 @@ function normalizeInventory(inventory) {
   for (const weapon of weapons) weapon.equipped = weapon.id === equippedWeapon?.id;
 }
 
-function isCheckpointLevel(levelIndex) {
-  return levelIndex >= 8 && (levelIndex - 8) % 10 === 0;
-}
+function getNextCheckpointLevel(levelIndex, mode) {
+  if (mode === "story") {
+    for (let nextIndex = levelIndex + 1; nextIndex < storyChapters.length; nextIndex += 1) {
+      if (isCheckpointLevel(nextIndex, mode)) return nextIndex + 1;
+    }
+    return null;
+  }
 
-function getNextCheckpointLevel(levelIndex) {
   let checkpointIndex = Math.floor(levelIndex / 10) * 10 + 8;
   if (checkpointIndex <= levelIndex) checkpointIndex += 10;
-  return checkpointIndex + 1;
+  return checkpointIndex < levels.length ? checkpointIndex + 1 : null;
 }
 
 function grantLoot(player, room, loot) {
@@ -542,7 +748,7 @@ function grantLoot(player, room, loot) {
 function resetLevel(room) {
   makeRoomKeys(room);
   room.completed = false;
-  room.enemies = makeMonsters(room.levelIndex, room.difficulty);
+  room.enemies = makeMonsters(room.levelIndex, room.difficulty, room.mode);
   room.chests = makeChests(room.levelIndex, room.difficulty.chestCount);
   room.platforms = makeRoomPlatforms(room.levelIndex);
   room.projectiles = [];
@@ -561,7 +767,7 @@ function resetLevel(room) {
     player.grounded = true;
     player.health = player.lives > 0 ? 3 : 0;
     player.atDoor = false;
-    player.invulnerable = 0;
+    player.invulnerable = room.mode === "story" ? 4.5 : 0;
     player.attackCooldown = 0;
     player.attackFlash = 0;
     player.interactHeld = false;
@@ -638,8 +844,8 @@ function publicState(room) {
     mode: room.mode,
     levelIndex: room.levelIndex,
     checkpointLevel: room.checkpointIndex + 1,
-    nextCheckpointLevel: getNextCheckpointLevel(room.levelIndex),
-    isCheckpointLevel: isCheckpointLevel(room.levelIndex),
+    nextCheckpointLevel: getNextCheckpointLevel(room.levelIndex, room.mode),
+    isCheckpointLevel: isCheckpointLevel(room.levelIndex, room.mode),
     levelCount: room.mode === "story" ? storyChapters.length : levels.length,
     levelName: level.name,
     theme: level.theme,
@@ -658,30 +864,50 @@ function publicState(room) {
     keyAvailable: !room.keyCollected && room.switchesSolved && room.bossLoot === null
       && room.enemies.every((enemy) => enemy.health <= 0),
     keyCollected: room.keyCollected,
-    keys: room.keys ?? [],
-    switches: room.switches ?? [],
+    keys: (room.keys ?? []).map((key) => ({ ...key })),
+    switches: (room.switches ?? []).map((switchState) => ({ ...switchState })),
     switchesSolved: room.switchesSolved ?? false,
-    projectiles: room.projectiles ?? [],
-    bossAttacks: room.bossAttacks ?? [],
+    projectiles: (room.projectiles ?? []).map((projectile) => ({ ...projectile })),
+    bossAttacks: (room.bossAttacks ?? []).map((attack) => ({ ...attack })),
     hazards: level.hazards ?? [],
     completed: room.completed,
+    campaignEnding: room.mode === "story" && room.completed ? campaignEnding : null,
     difficulty: room.difficulty,
     enemyCount: room.enemies.filter((enemy) => enemy.health > 0).length,
     chests: room.chests.map(({ loot, ...chest }) => ({ ...chest, rarity: loot.rarity, role: loot.role })),
     hearts: room.hearts.filter((heart) => !heart.collected),
-    bossLoot: room.bossLoot,
+    bossLoot: room.bossLoot ? { ...room.bossLoot } : null,
     storyBeat: room.storyBeat?.expiresAt > Date.now() ? room.storyBeat : null,
     lootNotice: room.lootNoticeExpiresAt > Date.now() ? room.lootNotice : null,
     players: [...room.players.values()].map(({
       socket, sessionToken, disconnectedUntil, lastEmoteAt, input, jumpHeld, attackHeld, attackCooldown, invulnerable, ...player
-    }) => ({ ...player, connected: socket?.readyState === WebSocket.OPEN })),
+    }) => ({
+      ...player,
+      inventory: {
+        ...player.inventory,
+        items: player.inventory.items.map((item) => ({ ...item })),
+      },
+      connected: socket?.readyState === WebSocket.OPEN,
+    })),
     enemies: room.enemies.map(({ minX, maxX, attackCooldown, loot, ...enemy }) => enemy),
-    platforms: room.platforms ?? level.platforms,
+    platforms: (room.platforms ?? level.platforms).map((platform) => ({ ...platform })),
   };
 }
 
-function broadcast(room) {
-  const message = JSON.stringify(publicState(room));
+function broadcast(room, full = true) {
+  const previous = room.lastPublicState;
+  const nextRevision = (room.stateRevision ?? 0) + 1;
+  const snapshot = publicState(room);
+  snapshot.revision = nextRevision;
+  const forceFull = !previous || previous.levelIndex !== snapshot.levelIndex;
+  const delta = !full && !forceFull ? createStateDelta(previous, snapshot) : null;
+  if (!full && !forceFull && !delta) {
+    persistRoom(room);
+    return;
+  }
+  room.stateRevision = nextRevision;
+  room.lastPublicState = snapshot;
+  const message = JSON.stringify(delta ?? snapshot);
   for (const player of room.players.values()) {
     if (player.socket?.readyState === WebSocket.OPEN) player.socket.send(message);
   }
@@ -838,6 +1064,14 @@ function enterRoom(socket, room, name) {
     return;
   }
 
+  const difficulty = room.started
+    ? room.difficulty
+    : createDifficulty(room.difficulty.name, room.players.size + 1);
+  if (!difficulty) {
+    fail(socket, "This room has an invalid difficulty setting.");
+    return;
+  }
+
   const id = randomUUID();
   const player = {
     id,
@@ -873,8 +1107,8 @@ function enterRoom(socket, room, name) {
   player.inventory = makeInventory(id);
   room.players.set(id, player);
   if (!room.started) {
-    room.difficulty = difficultyFor(room.players.size);
-    room.enemies = makeMonsters(room.levelIndex, room.difficulty);
+    room.difficulty = difficulty;
+    room.enemies = makeMonsters(room.levelIndex, room.difficulty, room.mode);
     room.chests = makeChests(room.levelIndex, room.difficulty.chestCount);
   }
   socket.roomCode = room.code;
@@ -912,8 +1146,15 @@ function handleMessage(socket, payload) {
 
   if (payload.type === "create") {
     if (socket.roomCode) return fail(socket, "You are already in a room.");
+    const requestedDifficulty = payload.difficulty === undefined
+      ? DEFAULT_DIFFICULTY
+      : typeof payload.difficulty === "string"
+        ? payload.difficulty.toUpperCase()
+        : null;
+    const difficulty = requestedDifficulty ? createDifficulty(requestedDifficulty, 1) : null;
+    if (!difficulty) return fail(socket, "Choose a valid difficulty.");
+
     const code = makeCode();
-    const difficulty = difficultyFor(1);
     const room = {
       code,
       hostId: null,
@@ -925,7 +1166,7 @@ function handleMessage(socket, payload) {
       keyCollected: false,
       completed: false,
       difficulty,
-      enemies: makeMonsters(0, difficulty),
+      enemies: makeMonsters(0, difficulty, "story"),
       chests: makeChests(0, difficulty.chestCount),
       hearts: makeHearts(0),
       bossLoot: null,
@@ -958,6 +1199,13 @@ function handleMessage(socket, payload) {
   const player = room?.players.get(socket.playerId);
   if (!room || !player) return;
 
+  if (payload.type === "state-sync") {
+    const snapshot = publicState(room);
+    snapshot.revision = room.stateRevision ?? 0;
+    send(socket, snapshot);
+    return;
+  }
+
   if (payload.type === "leave") {
     removePlayer(room, player.id);
     socket.roomCode = null;
@@ -976,7 +1224,7 @@ function handleMessage(socket, payload) {
     return;
   }
 
-  if (payload.type.startsWith("trade-") || payload.type === "equip-item") {
+  if (typeof payload.type === "string" && (payload.type.startsWith("trade-") || payload.type === "equip-item")) {
     handleTradeMessage(socket, room, player, payload);
     return;
   }
@@ -1036,8 +1284,8 @@ function removePlayer(room, playerId) {
       ?? room.players.keys().next().value;
   }
   if (!room.started) {
-    room.difficulty = difficultyFor(room.players.size);
-    room.enemies = makeMonsters(room.levelIndex, room.difficulty);
+    room.difficulty = createDifficulty(room.difficulty.name, room.players.size);
+    room.enemies = makeMonsters(room.levelIndex, room.difficulty, room.mode);
     room.chests = makeChests(room.levelIndex, room.difficulty.chestCount);
   }
   broadcast(room);
@@ -1079,8 +1327,11 @@ const server = createServer(async (request, response) => {
 
   const files = {
     "/": ["public/index.html", "text/html; charset=utf-8"],
+    "/privacy": ["public/privacy.html", "text/html; charset=utf-8"],
     "/styles.css": ["public/styles.css", "text/css; charset=utf-8"],
     "/game.js": ["public/game.js", "text/javascript; charset=utf-8"],
+    "/storage-notice.js": ["public/storage-notice.js", "text/javascript; charset=utf-8"],
+    "/state-delta.js": ["state-delta.js", "text/javascript; charset=utf-8"],
   };
   const file = files[pathname];
   if (!file) {
@@ -1099,9 +1350,21 @@ const server = createServer(async (request, response) => {
   }
 });
 
-const sockets = new WebSocketServer({ server });
+const sockets = new WebSocketServer({ server, maxPayload: 16 * 1024, perMessageDeflate: false });
 sockets.on("connection", (socket) => {
+  let messageWindowStartedAt = Date.now();
+  let messagesInWindow = 0;
   socket.on("message", (raw) => {
+    const now = Date.now();
+    if (now - messageWindowStartedAt >= 1000) {
+      messageWindowStartedAt = now;
+      messagesInWindow = 0;
+    }
+    messagesInWindow += 1;
+    if (messagesInWindow > 120) {
+      socket.close(1008, "Message rate exceeded");
+      return;
+    }
     try {
       handleMessage(socket, JSON.parse(raw.toString()));
     } catch {
@@ -1182,10 +1445,17 @@ function updatePlayer(player, room, level, delta) {
   if (player.input.attack && !player.attackHeld && player.attackCooldown <= 0) {
     player.attackCooldown = 0.36;
     player.attackFlash = 0.16;
-    const target = room.enemies
-      .filter((enemy) => enemy.health > 0 && Math.abs(enemy.y - player.y) < (enemy.flying ? 72 : 52))
-      .filter((enemy) => (enemy.x - player.x) * player.facing >= -8 && Math.abs(enemy.x - player.x) <= 68)
-      .sort((first, second) => Math.abs(first.x - player.x) - Math.abs(second.x - player.x))[0];
+    let target = null;
+    let nearestEnemyDistance = Infinity;
+    for (const enemy of room.enemies) {
+      if (enemy.health <= 0 || Math.abs(enemy.y - player.y) >= (enemy.flying ? 72 : 52)
+        || (enemy.x - player.x) * player.facing < -8 || Math.abs(enemy.x - player.x) > 68) continue;
+      const distance = Math.abs(enemy.x - player.x);
+      if (distance < nearestEnemyDistance) {
+        target = enemy;
+        nearestEnemyDistance = distance;
+      }
+    }
     if (target) {
       if (blocksFrontalAttack(target, player.facing)) {
         room.lootNotice = "The frontal shield blocked your hit";
@@ -1270,9 +1540,16 @@ function updateMonster(monster, room, delta) {
   if (monster.health <= 0) return;
   monster.attackCooldown = Math.max(0, monster.attackCooldown - delta);
   monster.rangedCooldown = Math.max(0, monster.rangedCooldown - delta);
-  const target = [...room.players.values()]
-    .filter((player) => player.socket && !player.atDoor && player.health > 0 && player.lives > 0)
-    .sort((first, second) => Math.abs(first.x - monster.x) - Math.abs(second.x - monster.x))[0];
+  let target = null;
+  let nearestDistance = Infinity;
+  for (const player of room.players.values()) {
+    if (!player.socket || player.atDoor || player.health <= 0 || player.lives <= 0) continue;
+    const distance = Math.abs(player.x - monster.x);
+    if (distance < nearestDistance) {
+      target = player;
+      nearestDistance = distance;
+    }
+  }
   const horizontalDistance = target ? target.x - monster.x : 0;
   if (monster.bossPattern && updateBossSpecial(monster, room, target, delta)) return;
   if (target && Math.abs(horizontalDistance) < (monster.flying ? 260 : 330)) {
@@ -1484,45 +1761,41 @@ function updateBossAttacks(room, delta) {
 function updateStoryProgress(room) {
   if (room.mode !== "story" || room.completed) return;
   room.storyEvents ??= {};
+  const chapter = storyChapters[room.levelIndex];
   const boss = room.enemies.find((enemy) => enemy.boss);
   if (boss?.health <= 0 && !room.storyEvents.bossDefeated) {
     room.storyEvents.bossDefeated = true;
-    const lines = [
-      "The Cloverguard is down! The ward seal is yours—find the key.",
-      "The guardian's roots are quiet. The path to Emberstone is open.",
-      "The last seal is free! Gather together at the door.",
-    ];
     room.storyBeat = {
       id: `${room.levelIndex}:boss-defeated`,
       speaker: "RILL · TRAIL GUIDE",
-      text: lines[room.levelIndex],
+      text: chapter.bossDefeatedLine,
       expiresAt: Date.now() + 5200,
     };
-  } else if (room.levelIndex === 0 && !room.storyEvents.midpoint
-    && [...room.players.values()].some((player) => player.lives > 0 && player.x >= 570)) {
-    room.storyEvents.midpoint = true;
-    room.storyBeat = {
-      id: `${room.levelIndex}:midpoint`,
-      speaker: "RILL · TRAIL GUIDE",
-      text: "The guardian carries the ward seal. Stay sharp—the trail narrows ahead.",
-      expiresAt: Date.now() + 5200,
-    };
-  } else if (room.levelIndex === 1 && room.switches.length && room.switchesSolved
+  } else if (chapter.switchesSolvedLine && room.switches.length && room.switchesSolved
     && !room.storyEvents.switchesSolved) {
     room.storyEvents.switchesSolved = true;
     room.storyBeat = {
       id: `${room.levelIndex}:switches-solved`,
       speaker: "RILL · TRAIL GUIDE",
-      text: "Both runes answer! The forest has revealed the trail key.",
+      text: chapter.switchesSolvedLine,
       expiresAt: Date.now() + 5200,
     };
-  } else if (room.levelIndex === 2 && boss && boss.health > 0
+  } else if (chapter.bossHalfHealthLine && boss && boss.health > 0
     && boss.health <= boss.maxHealth / 2 && !room.storyEvents.bossHalfHealth) {
     room.storyEvents.bossHalfHealth = true;
     room.storyBeat = {
       id: `${room.levelIndex}:boss-half-health`,
       speaker: "RILL · TRAIL GUIDE",
-      text: "The guardian is losing its grip—watch for the ember volley, then strike!",
+      text: chapter.bossHalfHealthLine,
+      expiresAt: Date.now() + 5200,
+    };
+  } else if (chapter.midpointLine && !room.storyEvents.midpoint
+    && [...room.players.values()].some((player) => player.lives > 0 && player.x >= 570)) {
+    room.storyEvents.midpoint = true;
+    room.storyBeat = {
+      id: `${room.levelIndex}:midpoint`,
+      speaker: "RILL · TRAIL GUIDE",
+      text: chapter.midpointLine,
       expiresAt: Date.now() + 5200,
     };
   }
@@ -1605,7 +1878,7 @@ function advanceRoom(room) {
   const livingPlayers = [...room.players.values()].filter((player) => player.socket && player.lives > 0);
   if (!livingPlayers.length) return;
   const downedPlayers = [...room.players.values()].filter((player) => player.lives <= 0);
-  const rescuingAtCheckpoint = downedPlayers.length > 0 && isCheckpointLevel(room.levelIndex + 1);
+  const rescuingAtCheckpoint = downedPlayers.length > 0 && isCheckpointLevel(room.levelIndex + 1, room.mode);
   const reachedDoor = rescuingAtCheckpoint
     ? livingPlayers.some((player) => player.atDoor)
     : livingPlayers.every((player) => player.atDoor);
@@ -1616,7 +1889,7 @@ function advanceRoom(room) {
     return;
   }
   room.levelIndex += 1;
-  const checkpointReached = isCheckpointLevel(room.levelIndex);
+  const checkpointReached = isCheckpointLevel(room.levelIndex, room.mode);
   if (checkpointReached) {
     room.checkpointIndex = room.levelIndex;
     for (const player of room.players.values()) {
@@ -1630,44 +1903,82 @@ function advanceRoom(room) {
   }
 }
 
+const simulationTickMs = 50;
+const simulationDelta = simulationTickMs / 1000;
+
 setInterval(() => {
-  const now = Date.now();
-  const delta = Math.min((now - (updateLoop.last ?? now)) / 1000, 0.05);
-  updateLoop.last = now;
   for (const room of rooms.values()) {
     if (!room.started) continue;
     const level = levels[room.levelIndex];
-    updateRoomPlatforms(room, delta);
-    for (const player of room.players.values()) updatePlayer(player, room, level, delta);
-    for (const monster of room.enemies) updateMonster(monster, room, delta);
-    updateBossAttacks(room, delta);
-    updateProjectiles(room, delta);
+    updateRoomPlatforms(room, simulationDelta);
+    for (const player of room.players.values()) updatePlayer(player, room, level, simulationDelta);
+    for (const monster of room.enemies) updateMonster(monster, room, simulationDelta);
+    updateBossAttacks(room, simulationDelta);
+    updateProjectiles(room, simulationDelta);
     updateCoopPuzzle(room);
     updateStoryProgress(room);
-    updateRevives(room, delta);
+    updateRevives(room, simulationDelta);
     advanceRoom(room);
-    broadcast(room);
+    broadcast(room, false);
   }
-}, 50);
-
-function updateLoop() {}
+}, simulationTickMs);
 
 setInterval(removeExpiredPlayers, 1000);
 
-async function startServer() {
-  if (redisClient) {
-    redisClient.on("error", (error) => console.error("Redis connection error.", error));
-    await redisClient.connect();
+let redisConnectInProgress = false;
+let redisRetryTimer = null;
+let lastRedisErrorLoggedAt = 0;
+let redisReconnectWarningLogged = false;
+
+function logRedisError(error) {
+  const now = Date.now();
+  if (now - lastRedisErrorLoggedAt < 30_000) return;
+  lastRedisErrorLoggedAt = now;
+  console.error("Redis connection error.", error?.code ?? error?.message ?? error);
+}
+
+async function connectRedis() {
+  if (!redisClient || redisConnectInProgress) return;
+  redisConnectInProgress = true;
+  try {
+    if (!redisClient.isReady) {
+      if (redisClient.isOpen) throw new Error("Redis connection is not ready.");
+      await redisClient.connect();
+    }
     await restoreRooms();
-  } else {
-    console.warn("REDIS_URL is not set; room recovery will not survive a server restart.");
+  } catch (error) {
+    logRedisError(error);
+    if (!redisRetryTimer) {
+      redisRetryTimer = setTimeout(() => {
+        redisRetryTimer = null;
+        void connectRedis();
+      }, 5000);
+    }
+  } finally {
+    redisConnectInProgress = false;
   }
+}
+
+function startRedis() {
+  if (!redisClient) {
+    console.warn("REDIS_URL is not set; room recovery will not survive a server restart.");
+    return;
+  }
+  redisClient.on("error", logRedisError);
+  redisClient.on("reconnecting", () => {
+    if (redisReconnectWarningLogged) return;
+    redisReconnectWarningLogged = true;
+    console.warn("Redis reconnecting; room persistence is temporarily unavailable.");
+  });
+  redisClient.on("ready", () => { redisReconnectWarningLogged = false; });
+  void connectRedis();
+}
+
+function startServer() {
   server.listen(port, "0.0.0.0", () => {
     console.log(`Pixel Quest is running at http://localhost:${port}`);
   });
+  startRedis();
 }
 
-startServer().catch((error) => {
-  console.error("Could not start the game server.", error);
-  process.exitCode = 1;
-});
+startServer();

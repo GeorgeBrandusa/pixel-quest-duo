@@ -4,6 +4,7 @@ import {
   advanceReviveProgress,
   blocksFrontalAttack,
   hasSimultaneousSwitchPress,
+  isCheckpointLevel,
   isCoopPuzzleLevel,
   lootRarity,
   nextJumpCount,
@@ -31,17 +32,34 @@ test("co-op switches require two distinct living players holding interact", () =
   assert.equal(hasSimultaneousSwitchPress([player("a", 10), player("b", 100)], switches.slice(0, 1)), false);
 });
 
-test("story campaign adds a co-op switch puzzle to its second chapter only", () => {
+test("story campaign adds co-op switch puzzles at designated chapters", () => {
   assert.equal(isCoopPuzzleLevel(1, 2, "story"), true);
+  assert.equal(isCoopPuzzleLevel(11, 2, "story"), true);
+  assert.equal(isCoopPuzzleLevel(17, 2, "story"), true);
   assert.equal(isCoopPuzzleLevel(1, 1, "story"), false);
   assert.equal(isCoopPuzzleLevel(0, 2, "story"), false);
   assert.equal(isCoopPuzzleLevel(4, 2, "endless"), true);
   assert.equal(isCoopPuzzleLevel(1, 2, "endless"), false);
 });
 
-test("each story chapter selects a different boss attack pattern", () => {
-  assert.deepEqual([0, 1, 2].map(storyBossPattern), ["charge", "roots", "ember-volley"]);
-  assert.equal(storyBossPattern(3), null);
+test("story checkpoints occur every two chapters without changing endless checkpoints", () => {
+  assert.equal(isCheckpointLevel(0, "story"), false);
+  assert.equal(isCheckpointLevel(1, "story"), true);
+  assert.equal(isCheckpointLevel(3, "story"), true);
+  assert.equal(isCheckpointLevel(5, "story"), true);
+  assert.equal(isCheckpointLevel(7, "story"), true);
+  assert.equal(isCheckpointLevel(9, "story"), true);
+  assert.equal(isCheckpointLevel(8, "story"), false);
+  assert.equal(isCheckpointLevel(8, "endless"), true);
+  assert.equal(isCheckpointLevel(18, "endless"), true);
+  assert.equal(isCheckpointLevel(7, "endless"), false);
+});
+
+test("story boss patterns cycle across the expanded campaign", () => {
+  assert.deepEqual([0, 1, 2, 3, 4, 5].map(storyBossPattern), [
+    "charge", "roots", "ember-volley", "charge", "roots", "ember-volley",
+  ]);
+  assert.equal(storyBossPattern(-1), null);
 });
 
 test("front shields block facing attacks but leave the rear exposed", () => {
