@@ -4,6 +4,22 @@ const canvas = document.querySelector("#game-canvas");
 const context = canvas.getContext("2d");
 const logicalWidth = 960;
 const logicalHeight = 540;
+const emptyList = [];
+const previewPlatforms = [
+  { x: 168, y: 420, width: 132, height: 18 },
+  { x: 356, y: 346, width: 140, height: 18 },
+  { x: 548, y: 420, width: 152, height: 18 },
+  { x: 744, y: 334, width: 130, height: 18 },
+];
+const previewPlayer = { x: 65, y: 464, color: "#ef6a4b", name: "YOU", vx: 0, id: null };
+const portraitGameQuery = window.matchMedia("(max-width: 540px) and (orientation: portrait)");
+const backgroundPalettes = {
+  meadow: { sky: "#f6dfb1", sun: "#f1bd65", cloud: "#d8bd8c", far: "#c5c58a", near: "#a5b57c", ground: "#719768", grass: "#95b87a", detail: "#648b62" },
+  forest: { sky: "#dce2b2", sun: "#e8c66d", cloud: "#c0c99a", far: "#9dae79", near: "#78976b", ground: "#557d5e", grass: "#8eaa6d", detail: "#3e684e" },
+  cavern: { sky: "#66777a", sun: "#e58e61", cloud: "#8b9290", far: "#536667", near: "#435755", ground: "#534b4a", grass: "#b67a5e", detail: "#373d3d" },
+  coast: { sky: "#a7d2ce", sun: "#f2c56b", cloud: "#e7e0c3", far: "#72b0a5", near: "#57958f", ground: "#417b79", grass: "#d9b879", detail: "#2e6567" },
+  ruins: { sky: "#e9c79d", sun: "#f1b85c", cloud: "#cba77d", far: "#b89978", near: "#8e8067", ground: "#716451", grass: "#a18c65", detail: "#554c40" },
+};
 const defaultControls = {
   left: "KeyA",
   right: "KeyD",
@@ -240,6 +256,7 @@ let copyFeedbackTimer = null;
 const quickEmoteTimers = new Map();
 const backgroundCache = new Map();
 const emptyActorMap = new Map();
+const cameraLayout = { visibleWorldWidth: logicalWidth };
 
 function setText(element, value) {
   const text = String(value);
@@ -255,6 +272,7 @@ function showScreen(name) {
   }
   if (ui.canvasHosts[name]) ui.canvasHosts[name].append(canvas);
   document.body.classList.toggle("game-open", name === "game");
+  refreshGameCameraLayout();
 }
 
 function savePreferences() {
@@ -1251,20 +1269,13 @@ setInterval(() => {
 }, 50);
 
 function drawBackground(theme = "meadow") {
-  const palettes = {
-    meadow: { sky: "#f6dfb1", sun: "#f1bd65", cloud: "#d8bd8c", far: "#c5c58a", near: "#a5b57c", ground: "#719768", grass: "#95b87a", detail: "#648b62" },
-    forest: { sky: "#dce2b2", sun: "#e8c66d", cloud: "#c0c99a", far: "#9dae79", near: "#78976b", ground: "#557d5e", grass: "#8eaa6d", detail: "#3e684e" },
-    cavern: { sky: "#66777a", sun: "#e58e61", cloud: "#8b9290", far: "#536667", near: "#435755", ground: "#534b4a", grass: "#b67a5e", detail: "#373d3d" },
-    coast: { sky: "#a7d2ce", sun: "#f2c56b", cloud: "#e7e0c3", far: "#72b0a5", near: "#57958f", ground: "#417b79", grass: "#d9b879", detail: "#2e6567" },
-    ruins: { sky: "#e9c79d", sun: "#f1b85c", cloud: "#cba77d", far: "#b89978", near: "#8e8067", ground: "#716451", grass: "#a18c65", detail: "#554c40" },
-  };
-  const themeKey = palettes[theme] ? theme : "meadow";
+  const themeKey = backgroundPalettes[theme] ? theme : "meadow";
   if (backgroundCache.has(themeKey)) return backgroundCache.get(themeKey);
   const background = document.createElement("canvas");
   background.width = logicalWidth;
   background.height = logicalHeight;
   const context = background.getContext("2d");
-  const colors = palettes[themeKey];
+  const colors = backgroundPalettes[themeKey];
   context.fillStyle = colors.sky;
   context.fillRect(0, 0, 960, 540);
   context.fillStyle = colors.sky;
@@ -1363,7 +1374,7 @@ function drawPlatform(platform, theme = "meadow") {
   }
 }
 
-function drawHazards(hazards = []) {
+function drawHazards(hazards = emptyList) {
   for (const hazard of hazards) {
     if (hazard.type === "spikes") {
       context.fillStyle = "#55413d";
@@ -1389,7 +1400,7 @@ function drawHazards(hazards = []) {
 }
 
 function drawSwitches(room) {
-  for (const puzzleSwitch of room?.switches ?? []) {
+  for (const puzzleSwitch of room?.switches ?? emptyList) {
     context.fillStyle = room.switchesSolved ? "#8fcb83" : "#35483d";
     context.fillRect(puzzleSwitch.x - 15, puzzleSwitch.y - 9, 30, 18);
     context.fillStyle = room.switchesSolved ? "#d9f0a8" : "#e4ad43";
@@ -1401,7 +1412,7 @@ function drawSwitches(room) {
   }
 }
 
-function drawProjectiles(projectiles = []) {
+function drawProjectiles(projectiles = emptyList) {
   for (const projectile of projectiles) {
     context.fillStyle = projectile.type === "ember" ? "#ef6a4b" : "#f3a267";
     context.fillRect(Math.round(projectile.x - 5), Math.round(projectile.y - 3), 10, 6);
@@ -1410,7 +1421,7 @@ function drawProjectiles(projectiles = []) {
   }
 }
 
-function drawBossAttacks(attacks = []) {
+function drawBossAttacks(attacks = emptyList) {
   for (const attack of attacks) {
     const warning = attack.warning > 0;
     context.fillStyle = warning ? "#e4ad4380" : "#507b4f";
@@ -1511,25 +1522,31 @@ function drawDoor(room) {
 
 function drawKey(room) {
   if (!room?.keyAvailable) return;
-  const keys = room.keys?.length ? room.keys.filter((key) => !key.collected) : [{ x: room.keyX, y: room.keyY }];
-  for (const key of keys) {
-    const x = Math.round(key.x);
-    const y = Math.round(key.y);
-    context.fillStyle = "#7e5834";
-    context.fillRect(x - 2, y + 11, 24, 3);
-    context.fillStyle = "#f4c754";
-    context.fillRect(x, y, 14, 14);
-    context.fillStyle = "#ffe69a";
-    context.fillRect(x + 3, y + 3, 8, 8);
-    context.fillStyle = "#ae7938";
-    context.fillRect(x + 5, y + 5, 4, 4);
-    context.fillStyle = "#f4c754";
-    context.fillRect(x + 11, y + 5, 23, 5);
-    context.fillRect(x + 26, y + 9, 5, 6);
-    context.fillRect(x + 33, y + 9, 5, 6);
-    context.fillStyle = "#fff2c2";
-    context.fillRect(x + 17, y + 2, 4, 3);
+  const keys = room.keys;
+  if (keys?.length) {
+    for (const key of keys) if (!key.collected) drawKeyAt(key.x, key.y);
+    return;
   }
+  drawKeyAt(room.keyX, room.keyY);
+}
+
+function drawKeyAt(keyX, keyY) {
+  const x = Math.round(keyX);
+  const y = Math.round(keyY);
+  context.fillStyle = "#7e5834";
+  context.fillRect(x - 2, y + 11, 24, 3);
+  context.fillStyle = "#f4c754";
+  context.fillRect(x, y, 14, 14);
+  context.fillStyle = "#ffe69a";
+  context.fillRect(x + 3, y + 3, 8, 8);
+  context.fillStyle = "#ae7938";
+  context.fillRect(x + 5, y + 5, 4, 4);
+  context.fillStyle = "#f4c754";
+  context.fillRect(x + 11, y + 5, 23, 5);
+  context.fillRect(x + 26, y + 9, 5, 6);
+  context.fillRect(x + 33, y + 9, 5, 6);
+  context.fillStyle = "#fff2c2";
+  context.fillRect(x + 17, y + 2, 4, 3);
 }
 
 function drawHeart(heart) {
@@ -1635,11 +1652,25 @@ function drawMonster(enemy) {
 
 function drawPlayerEquipment(player, inventory, x, y) {
   if (!inventory) return;
-  const items = inventory.items ?? [];
-  const parts = items.filter((item) => item.type === "armor" && item.equipped).map((item) => item.name.toLowerCase());
-  if (parts.length) {
-    const armorColor = parts.some((part) => /ember|cinder|basalt/.test(part)) ? "#bd8068"
-      : parts.some((part) => /moon|steel|sunward/.test(part)) ? "#bdc9c4" : "#779882";
+  const items = inventory.items ?? emptyList;
+  let hasArmor = false;
+  let hasEmberArmor = false;
+  let hasMetalArmor = false;
+  let hasHelmet = false;
+  let hasBoots = false;
+  let hasShield = false;
+  for (const item of items) {
+    if (item.type !== "armor" || !item.equipped) continue;
+    hasArmor = true;
+    hasEmberArmor = hasEmberArmor || /ember|cinder|basalt/i.test(item.name);
+    hasMetalArmor = hasMetalArmor || /moon|steel|sunward/i.test(item.name);
+    hasHelmet = hasHelmet || /helm|crown/i.test(item.name);
+    hasBoots = hasBoots || /boot|greave/i.test(item.name);
+    hasShield = hasShield || /shield|buckler|guard/i.test(item.name);
+  }
+  if (hasArmor) {
+    const armorColor = hasEmberArmor ? "#bd8068"
+      : hasMetalArmor ? "#bdc9c4" : "#779882";
     context.fillStyle = "#37443e";
     context.fillRect(x + 3, y + 13, 23, 16);
     context.fillStyle = armorColor;
@@ -1654,7 +1685,7 @@ function drawPlayerEquipment(player, inventory, x, y) {
     context.fillRect(x + 19, y + 15, 4, 3);
     context.fillRect(x + 9, y + 27, 3, 3);
     context.fillRect(x + 18, y + 27, 3, 3);
-    if (parts.some((part) => /helm|crown/.test(part))) {
+    if (hasHelmet) {
       context.fillStyle = armorColor;
       context.fillRect(x + 5, y - 2, 19, 6);
       context.fillRect(x + 8, y - 6, 4, 5);
@@ -1662,12 +1693,12 @@ function drawPlayerEquipment(player, inventory, x, y) {
       context.fillStyle = "#ead99f";
       context.fillRect(x + 13, y - 2, 4, 4);
     }
-    if (parts.some((part) => /boot|greave/.test(part))) {
+    if (hasBoots) {
       context.fillStyle = armorColor;
       context.fillRect(x + 5, y + 31, 9, 6);
       context.fillRect(x + 16, y + 31, 9, 6);
     }
-    if (parts.some((part) => /shield|buckler|guard/.test(part))) {
+    if (hasShield) {
       const shieldX = player.facing < 0 ? x + 24 : x - 5;
       context.fillStyle = "#d7bd75";
       context.fillRect(shieldX, y + 16, 7, 12);
@@ -1676,7 +1707,13 @@ function drawPlayerEquipment(player, inventory, x, y) {
     }
   }
 
-  const weapon = items.find((item) => item.type === "weapon" && item.equipped);
+  let weapon = null;
+  for (const item of items) {
+    if (item.type === "weapon" && item.equipped) {
+      weapon = item;
+      break;
+    }
+  }
   if (!weapon) return;
   const facing = player.facing < 0 ? -1 : 1;
   const handX = facing > 0 ? x + 24 : x + 4;
@@ -1777,46 +1814,52 @@ function drawPlayer(player, index, inventory) {
 
 function getCameraX(room = state.room) {
   if (state.screen !== "game" || !room) return 0;
-  const frame = ui.canvasHosts.game;
-  const scale = Math.max(0.01, frame.clientHeight / logicalHeight);
-  const visibleWorldWidth = frame.clientWidth / scale;
-  const player = room.players.find((entry) => entry.id === state.id);
+  const visibleWorldWidth = cameraLayout.visibleWorldWidth;
+  let player = null;
+  for (const entry of room.players) {
+    if (entry.id === state.id) {
+      player = entry;
+      break;
+    }
+  }
   const targetX = player ? player.x + 14 : visibleWorldWidth / 2;
   const maxCameraX = Math.max(0, room.worldWidth - visibleWorldWidth);
   return Math.max(0, Math.min(maxCameraX, targetX - visibleWorldWidth * 0.42));
 }
 
-function updateGameCamera(room = state.room, cameraX = getCameraX(room)) {
-  const portraitGame = state.screen === "game"
-    && matchMedia("(max-width: 540px) and (orientation: portrait)").matches;
-  if (!portraitGame) {
-    canvas.style.width = "";
-    canvas.style.height = "";
-    canvas.style.transform = "";
-    return;
-  }
-
+function refreshGameCameraLayout() {
   const frame = ui.canvasHosts.game;
-  const scale = frame.clientHeight / logicalHeight;
-  canvas.style.width = `${logicalWidth * scale}px`;
-  canvas.style.height = `${logicalHeight * scale}px`;
-  canvas.style.transform = "";
+  const width = frame.clientWidth;
+  const height = frame.clientHeight;
+  const scale = Math.max(0.01, height / logicalHeight);
+  cameraLayout.visibleWorldWidth = width / scale;
+  const portraitGame = state.screen === "game" && portraitGameQuery.matches;
+  const canvasWidth = portraitGame ? `${logicalWidth * scale}px` : "";
+  const canvasHeight = portraitGame ? `${logicalHeight * scale}px` : "";
+  if (canvas.style.width !== canvasWidth) canvas.style.width = canvasWidth;
+  if (canvas.style.height !== canvasHeight) canvas.style.height = canvasHeight;
+  if (canvas.style.transform !== "") canvas.style.transform = "";
 }
 
-window.addEventListener("resize", () => updateGameCamera());
+window.addEventListener("resize", refreshGameCameraLayout);
 window.addEventListener("orientationchange", () => {
   clearGameplayInput();
-  updateGameCamera();
+  refreshGameCameraLayout();
 });
 document.addEventListener("visibilitychange", () => {
   state.lastFrameTime = null;
+  refreshGameCameraLayout();
   scheduleDrawScene();
 });
+if (typeof ResizeObserver === "function") {
+  const gameFrameResizeObserver = new ResizeObserver(refreshGameCameraLayout);
+  gameFrameResizeObserver.observe(ui.canvasHosts.game);
+}
 
 function applyResolution() {
   canvas.width = state.preferences.resolution;
   canvas.height = Math.round(state.preferences.resolution * logicalHeight / logicalWidth);
-  updateGameCamera();
+  refreshGameCameraLayout();
 }
 
 function interpolateActors(newer, previousById, amount, cache) {
@@ -1915,13 +1958,16 @@ function getRenderRoom() {
 }
 
 function advanceEffects(delta) {
-  for (const effect of state.effects) {
+  let writeIndex = 0;
+  for (let readIndex = 0; readIndex < state.effects.length; readIndex += 1) {
+    const effect = state.effects[readIndex];
     effect.life -= delta;
     effect.x += effect.vx * delta;
     effect.y += effect.vy * delta;
     effect.vy += 260 * delta;
+    if (effect.life > 0) state.effects[writeIndex++] = effect;
   }
-  state.effects = state.effects.filter((effect) => effect.life > 0);
+  state.effects.length = writeIndex;
 }
 
 function drawEffects() {
@@ -1947,7 +1993,6 @@ function drawScene(timestamp = performance.now()) {
   advanceEffects(delta);
   const room = getRenderRoom();
   const cameraX = getCameraX(room);
-  updateGameCamera(room, cameraX);
   context.setTransform(canvas.width / logicalWidth, 0, 0, canvas.height / logicalHeight, 0, 0);
   context.imageSmoothingEnabled = false;
   context.drawImage(drawBackground(room?.theme), 0, 0, logicalWidth, logicalHeight);
@@ -1957,26 +2002,24 @@ function drawScene(timestamp = performance.now()) {
   const shakeY = (Math.random() * 2 - 1) * state.shakeMagnitude * shakeScale;
   context.save();
   context.translate(-cameraX + shakeX, shakeY);
-  for (const platform of room?.platforms ?? [
-    { x: 168, y: 420, width: 132, height: 18 },
-    { x: 356, y: 346, width: 140, height: 18 },
-    { x: 548, y: 420, width: 152, height: 18 },
-    { x: 744, y: 334, width: 130, height: 18 },
-  ]) drawPlatform(platform, room?.theme);
+  for (const platform of room?.platforms ?? previewPlatforms) drawPlatform(platform, room?.theme);
   drawHazards(room?.hazards);
   drawBossAttacks(room?.bossAttacks);
   drawSwitches(room);
   drawDoor(room);
-  for (const chest of room?.chests ?? []) drawChest(chest);
+  for (const chest of room?.chests ?? emptyList) drawChest(chest);
   drawKey(room);
-  for (const heart of room?.hearts ?? []) drawHeart(heart);
+  for (const heart of room?.hearts ?? emptyList) drawHeart(heart);
   drawLoot(room?.bossLoot);
   drawProjectiles(room?.projectiles);
-  for (const enemy of room?.enemies ?? []) drawMonster(enemy);
+  for (const enemy of room?.enemies ?? emptyList) drawMonster(enemy);
   if (room?.players.length) {
-    room.players.forEach((player, index) => drawPlayer(player, index, player.inventory));
+    for (let index = 0; index < room.players.length; index += 1) {
+      const player = room.players[index];
+      drawPlayer(player, index, player.inventory);
+    }
   } else {
-    drawPlayer({ x: 65, y: 464, color: "#ef6a4b", name: "YOU", vx: 0, id: null }, 0);
+    drawPlayer(previewPlayer, 0);
   }
   drawEffects();
   context.restore();
