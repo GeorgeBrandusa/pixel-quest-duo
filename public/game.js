@@ -4,6 +4,7 @@ const canvas = document.querySelector("#game-canvas");
 const context = canvas.getContext("2d");
 const logicalWidth = 960;
 const logicalHeight = 540;
+const interpolationDelayMs = 100;
 const emptyList = [];
 const previewPlatforms = [
   { x: 168, y: 420, width: 132, height: 18 },
@@ -249,6 +250,7 @@ function showScreen(name) {
   if (ui.canvasHosts[name]) ui.canvasHosts[name].append(canvas);
   document.body.classList.toggle("game-open", name === "game");
   refreshGameCameraLayout();
+  scheduleDrawScene();
 }
 
 function savePreferences() {
@@ -1847,6 +1849,7 @@ function applyResolution() {
   canvas.width = state.preferences.resolution;
   canvas.height = Math.round(state.preferences.resolution * logicalHeight / logicalWidth);
   refreshGameCameraLayout();
+  scheduleDrawScene();
 }
 
 function interpolateActors(newer, previousById, amount, cache) {
@@ -1875,7 +1878,7 @@ function getRenderRoom() {
   let newer = snapshots[snapshots.length - 1] ?? null;
   let amount = 1;
   if (snapshots.length > 1) {
-    const renderTime = performance.now() - 70;
+    const renderTime = performance.now() - interpolationDelayMs;
     if (renderTime <= snapshots[0].time) {
       newer = snapshots[0];
     } else {
@@ -2012,7 +2015,7 @@ function drawScene(timestamp = performance.now()) {
   context.restore();
   context.textAlign = "left";
   if (shakeRemaining <= 0) state.shakeMagnitude = 0;
-  scheduleDrawScene();
+  if (state.screen === "game") scheduleDrawScene();
 }
 
 function initializeSettings() {

@@ -395,13 +395,16 @@ body.game-open .screen { min-height: 100svh; }
     justify-content: flex-start;
     padding-right: max(8px, env(safe-area-inset-right));
     padding-left: max(8px, env(safe-area-inset-left));
+    pointer-events: none;
   }
   .game-controls > .control-hint, .game-controls > .exit-hint { display: none; }
-  .mobile-controls { width: 100%; display: flex; align-items: center; gap: clamp(6px, 1vw, 12px); }
+  .game-stage { inset: 0; }
+  .mobile-controls { width: 100%; display: flex; align-items: flex-end; gap: clamp(4px, 1vw, 10px); }
+  .story-dialogue { top: 88px; }
   .touch-control {
-    width: clamp(46px, 6vw, 60px);
-    min-width: 46px;
-    height: clamp(46px, 6vh, 60px);
+    width: clamp(44px, 6vw, 64px);
+    min-width: 44px;
+    height: clamp(48px, 8vh, 64px);
     border: 1px solid #ffffff66;
     border-bottom-width: 3px;
     border-radius: 3px;
@@ -413,11 +416,13 @@ body.game-open .screen { min-height: 100svh; }
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
     touch-action: none;
+    pointer-events: auto;
   }
   .touch-control:active { transform: translateY(2px); border-bottom-width: 1px; }
-  .attack-control { color: #fff0d4; border-color: #ef6a4b; background: #a64c3c; }
-  .interact-control { color: #f7d67e; border-color: #b2894b; background: #5b523a; font: 11px var(--mono); }
-  .jump-control { width: clamp(72px, 9vw, 100px); border-color: var(--green); background: var(--green-dark); font: 9px var(--mono); }
+  .attack-control { width: clamp(54px, 8vw, 76px); height: clamp(58px, 10vh, 78px); margin-left: 0; color: #fff0d4; border-color: #ef6a4b; background: #a64c3c; font-size: 26px; }
+  .interact-control { order: 2; width: clamp(42px, 5vw, 56px); min-width: 42px; height: clamp(48px, 7vh, 60px); margin-left: auto; color: #f7d67e; border-color: #b2894b; background: #5b523a; font: 11px var(--mono); }
+  .jump-control { order: 3; width: clamp(56px, 7vw, 76px); height: clamp(52px, 8vh, 66px); margin-left: 0; border-color: var(--green); background: var(--green-dark); font: 9px var(--mono); }
+  .attack-control { order: 4; }
   .jump-control span { margin-left: 5px; font-size: 15px; }
   .inventory-button, .pause-button { min-width: 44px; min-height: 44px; }
 }
@@ -425,7 +430,7 @@ body.game-open .screen { min-height: 100svh; }
 @media (max-width: 900px), (any-pointer: coarse) and (max-width: 1100px) {
   .game-hud { align-items: flex-start; }
   .game-objective { position: absolute; top: 48px; left: 50%; width: max-content; max-width: calc(100% - 24px); transform: translateX(-50%); padding: 6px 9px; font-size: 8px; }
-  .quick-emotes { top: 47px; }
+  .quick-emotes { top: auto; right: 12px; bottom: max(120px, calc(env(safe-area-inset-bottom) + 110px)); left: auto; transform: none; }
   .quick-emotes button { min-height: 24px; padding: 0 6px; font-size: 7px; }
   .objective-radar { top: 48px; right: 8px; width: 82px; gap: 3px; font-size: 7px; }
   .objective-radar #radar-copy { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -436,13 +441,12 @@ body.game-open .screen { min-height: 100svh; }
 
 @media (orientation: landscape) and (max-height: 430px) and (max-width: 900px), (any-pointer: coarse) and (orientation: landscape) and (max-height: 430px) {
   .game-hud { padding-top: max(5px, env(safe-area-inset-top)); }
-  .game-stage { inset: 44px 0 58px; }
+  .game-stage { inset: 0; }
   .game-objective { top: 38px; }
-  .quick-emotes, .objective-radar { top: 38px; }
+  .objective-radar { top: 38px; }
   .player-vitals { top: 38px; }
-  .game-controls { bottom: max(5px, env(safe-area-inset-bottom)); }
-  .touch-control { height: 44px; }
-  .story-dialogue { top: 52px; }
+  .game-controls { bottom: max(8px, env(safe-area-inset-bottom)); }
+  .story-dialogue { top: 82px; }
 }
 
 @media (max-width: 540px) and (orientation: portrait) {
